@@ -7,7 +7,8 @@ use std::path::Path;
 use super::{append, appended, commit, options, replay, replay_from_here};
 use crate::format::checksum::checksum_metadata;
 use crate::format::object_header::{OCHK_SIGNATURE, OHDR_SIGNATURE};
-use crate::{H5File, H5FileOptions, H5Type};
+use crate::swmr::SwmrFileReader;
+use crate::{H5Dataset, H5File, H5FileOptions, H5Type, LibverBound};
 
 const PAGE: usize = 4096;
 
@@ -331,5 +332,123 @@ fn data_in_a_header_across_a_page_survives_a_kill_anywhere() {
                 _ => commit(),
             }
         }
+    });
+}
+
+/// Create a dataset with the index of which `sign` signs a block, whose first
+/// `chunks` chunks each hold their number, and make `change` in three sessions,
+/// where the page ends `before` bytes into the last block so signed. A change
+/// leaves the shape or makes it smaller, and tells how many chunks hold their
+/// number after it.
+fn index_across(
+    name: &str,
+    libver: LibverBound,
+    (sign, before): (&[u8], usize),
+    chunks: usize,
+    change: impl Fn(&Path, usize) -> usize,
+) {
+    let numbers = |count: usize| (0..count as i32).collect::<Vec<_>>();
+    let room = chunks as u64 + 3;
+    let (shape, max) = (vec![room], vec![None]);
+    replay(name, |path| {
+        let mut pad = 2 * PAGE;
+        for laid_out in [false, true] {
+            let file = H5File::options().libver(libver).create(path).unwrap();
+            let padding = file.new_dataset::<u8>().shape([pad as u64]);
+            let padding = padding.create("padding").unwrap();
+            padding.write_raw(&vec![0u8; pad]).unwrap();
+            file.close().unwrap();
+            let file = H5File::open_rw(path).unwrap();
+            file.set_libver_bound(libver).unwrap();
+            let dataset = file.new_dataset::<i32>().shape(&shape).max_shape(&max);
+            let dataset = dataset.chunk(&vec![1; shape.len()]).create("e").unwrap();
+            let mut count = shape.clone();
+            count[0] = chunks as u64;
+            dataset
+                .write_slice(&vec![0; count.len()], &count, &numbers(chunks))
+                .unwrap();
+            file.close().unwrap();
+            let image = std::fs::read(path).unwrap();
+            let at = image.windows(sign.len()).rposition(|w| w == sign).unwrap();
+            let more = (2 * PAGE - at % PAGE - before) % PAGE;
+            assert!(!laid_out || more == 0, "{name}");
+            pad += more;
+        }
+        replay_from_here(path);
+        for n in 0..3 {
+            let count = change(path, n);
+            commit();
+            let dataset = H5File::open(path).unwrap().dataset("e").unwrap();
+            let read = dataset.read_raw::<i32>().unwrap();
+            assert_eq!(read[..count], numbers(count), "{name}");
+        }
+    });
+}
+
+fn first_column(dataset: &H5Dataset, at: usize) -> Vec<u64> {
+    let mut start = vec![0; dataset.shape().unwrap().len()];
+    start[0] = at as u64;
+    start
+}
+
+fn fill_one(path: &Path, at: usize) -> usize {
+    let file = options().open_rw(path).unwrap();
+    let dataset = file.dataset("e").unwrap();
+    let start = first_column(&dataset, at);
+    dataset
+        .write_slice(&start, &vec![1; start.len()], &[at as i32])
+        .unwrap();
+    file.close().unwrap();
+    at + 1
+}
+
+fn fill_one_swmr(path: &Path, at: usize) -> usize {
+    let file = H5File::open(path).unwrap();
+    let start = first_column(&file.dataset("e").unwrap(), at);
+    file.close().unwrap();
+    let mut writer = options().open_swmr(path).unwrap();
+    writer.start_swmr().unwrap();
+    let mut reader = SwmrFileReader::open(path).unwrap();
+    assert_eq!(reader.read_dataset::<i32>("e").unwrap()[at], 0);
+    let dataset = writer.dataset_index("e").unwrap().unwrap();
+    let value = (at as i32).to_le_bytes();
+    writer
+        .write_chunks_at(dataset, &[(&start, &value)])
+        .unwrap();
+    writer.flush().unwrap();
+    reader.refresh().unwrap();
+    assert_eq!(reader.read_dataset::<i32>("e").unwrap()[at], at as i32);
+    writer.close().unwrap();
+    at + 1
+}
+
+/// Of 300 chunks some are in data blocks a super block names, which do not
+/// move with the blocks that are written over in place.
+#[test]
+fn an_extensible_array_across_a_page_survives_a_kill_anywhere() {
+    let across = |name, block, chunks, change: fn(&Path, usize) -> usize| {
+        index_across(name, LibverBound::V110, block, chunks, change)
+    };
+    across("array-data-block", (b"EADB", 100), 8, |path, n| {
+        fill_one(path, 8 + n)
+    });
+    across("array-index-block", (b"EAIB", 100), 3, |path, n| {
+        fill_one(path, 3 + n)
+    });
+    across("array-header", (b"EAHD", 64), 300, |path, n| {
+        fill_one(path, 300 + n)
+    });
+    across("array-shrink", (b"EADB", 100), 8, |path, n| {
+        let file = options().open_rw(path).unwrap();
+        let dataset = file.dataset("e").unwrap();
+        dataset.set_extent(&[7 - n as u64]).unwrap();
+        file.close().unwrap();
+        7 - n
+    });
+    across("array-swmr", (b"EADB", 100), 8, |path, n| {
+        fill_one_swmr(path, 8 + n)
+    });
+    across("array-header-swmr", (b"EAHD", 64), 300, |path, n| {
+        fill_one_swmr(path, 300 + n)
     });
 }

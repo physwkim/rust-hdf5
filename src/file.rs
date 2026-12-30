@@ -1794,7 +1794,9 @@ impl H5FileOptions {
     /// - A dataset's only chunk is named by its header. Where that record and the
     ///   header's checksum lie in two pages, [`H5Dataset::flush`] leaves a
     ///   compressed chunk that took a new place to the next commit; until then
-    ///   another reader finds the old values.
+    ///   another reader finds the old values. So it does where a block of a
+    ///   chunk index lay across a page boundary: the first change writes the
+    ///   index anew, and the next commit names it.
     /// - A shrink takes effect at once, whether or not a commit follows: the
     ///   shorter extent is written before any chunk leaves the index. After a
     ///   kill the chunks past it may still be indexed, so growing the dataset
@@ -1803,13 +1805,12 @@ impl H5FileOptions {
     ///   old extent, over the fill value where chunks were.
     /// - Under SWMR a header stays where a reader found it, so a kill can tear
     ///   one larger than a page.
-    /// - The chunk index of a dataset with one unlimited dimension has blocks
-    ///   that are written over in place: its header, its index block, and the
-    ///   data blocks naming chunks 4 to 243. So is the root of a version 1
-    ///   B-tree. Where a session without the option, or another library, put
-    ///   one of them across a page boundary, a kill can tear it, and chunks it
-    ///   leads to cannot be read; a B-tree of that version has no checksum, and
-    ///   they can also read as other values without an error.
+    /// - The header of the chunk index of a dataset of fixed shape, or with
+    ///   several unlimited dimensions, is written over in place, and so is the
+    ///   root of a version 1 B-tree. Where a session without the option, or
+    ///   another library, put one of them across a page boundary, a kill can
+    ///   tear it, and the chunks cannot be read; a B-tree of that version has
+    ///   no checksum, and they can also read as other values without an error.
     /// - Values written over in place (not appended) may be left half new.
     /// - A power cut or a kernel crash is another matter, and takes
     ///   [`sync_ordered`](Self::sync_ordered).

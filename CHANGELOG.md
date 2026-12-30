@@ -28,6 +28,11 @@
   from about 290 chunks on, and one of fewer chunks or with several unlimited
   dimensions where a session without the option had put the chunk's record and
   the checksum over it on two pages.
+- A process killed while a `crash_safe` session changed a dataset with one
+  unlimited dimension could leave it unreadable where a session without the
+  option, or another library, had put the header or the index block of its chunk
+  index, or a data block naming any of chunks 4 to 243, across a page boundary.
+  The first change writes such an index anew, once, 8 to 20 bytes a chunk.
 - With the `threadsafe` feature, reading strings while another thread wrote
   some could fail with "actual len exceeds EOA".
 
@@ -49,11 +54,11 @@
   its header, 55 at most. Only a session without the option, or another
   library, puts a header there. 0.8.8 lost the change without a kill.
 - As with 0.8.8, a kill can leave a dataset unreadable after a `crash_safe`
-  session changed it where a block of its chunk index lies across a page
-  boundary: with one unlimited dimension the header, the index block, or a data
-  block naming any of chunks 4 to 243, and the root of a version 1 B-tree, which
-  has no checksum, so that chunks can also read as other values without an
-  error. Only a session without the option, or another library, puts them there.
+  session changed it where the header of its chunk index lies across a page
+  boundary, in one of fixed shape or with several unlimited dimensions, or the
+  root of a version 1 B-tree, which has no checksum, so that chunks can also
+  read as other values without an error. Only a session without the option, or
+  another library, puts them there.
 - Strings rewritten at widely different lengths still grow the file, more
   slowly: 20 compressed ones of 100 bytes to 19 KB leave 827 KiB after 320
   sessions, 6,252 with 0.8.8 and 1,723 with libhdf5 1.14.6. A few such
