@@ -1804,7 +1804,9 @@ impl H5FileOptions {
     ///   with a page boundary between its extent and its checksum keeps the
     ///   old extent, over the fill value where chunks were.
     /// - Under SWMR a header stays where a reader found it, so a kill can tear
-    ///   one larger than a page.
+    ///   one larger than a page. So does the chunk index of a dataset whose
+    ///   header has too few bytes in its page, as above: a kill can tear a block
+    ///   of it that lies across a page boundary.
     /// - Values written over in place (not appended) may be left partly new.
     ///   One that lies across a page end can hold bytes of both, a wrong value
     ///   that gives no error.

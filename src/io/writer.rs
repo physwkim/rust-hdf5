@@ -13817,6 +13817,21 @@ impl Hdf5Writer {
         plan(cut).or_else(|_| plan(len))
     }
 
+    /// Whether the header at `addr` can name another block in one write.
+    fn header_has_room(&self, addr: u64) -> IoResult<bool> {
+        let held = self.held_header_blocks(addr);
+        let Some(&(_, len)) = held.as_ref().and_then(|blocks| blocks.first()) else {
+            return Ok(true);
+        };
+        if self.may_write_over(addr, len) {
+            return Ok(true);
+        }
+        let meta = self.stab_meta();
+        let stored = crate::io::object_header_io::read_stored_header(&self.handle, &meta, addr)?;
+        let (size, _) = self.plan_over(&stored.header, stored.format, addr, len)?;
+        Ok(self.may_write_over(addr, size as u64))
+    }
+
     /// The blocks a SWMR rewrite of the written header `held` describes puts
     /// `header` over, and how it divides between them. Chunk 0 keeps its
     /// block, whose address a reader holds, and what no longer fits it goes
@@ -20032,17 +20047,26 @@ impl Hdf5Writer {
         self.write_index(ds, c.ea_header_addr, &c.ea_header.encode(&self.ctx))
     }
 
-    /// Lay the extensible array of `m` anew before the session's first change
-    /// to it, where a block written over in place would not take the change in
-    /// one write ([`may_write_over`](Self::may_write_over)). The whole array:
-    /// each of its blocks names its header. The dataset's header names it last.
+    /// Lay the index of `m` anew where a change could not go over it in one
+    /// write ([`may_write_over`](Self::may_write_over)): before the first one,
+    /// or before SWMR starts, since a reader finds an index by its address.
+    fn relay_index(&self, ds: &DatasetCell, m: &mut DatasetInfo) -> IoResult<()> {
+        if self.swmr_active {
+            return Ok(());
+        }
+        self.relay_ea(ds, m)?;
+        self.relay_index_header(m)
+    }
+
+    /// [`relay_index`](Self::relay_index) of an extensible array. The whole
+    /// array: each of its blocks names its header. The dataset's header names
+    /// it last.
     fn relay_ea(&self, ds: &DatasetCell, m: &mut DatasetInfo) -> IoResult<()> {
         let element_size = m.datatype.element_size() as u64;
         let Some(c) = m.chunked.as_mut().and_then(IndexState::allocated_mut) else {
             return Ok(());
         };
-        // A SWMR reader has found the array by its header's address.
-        if !self.crash_safe || self.swmr_active || c.unflushed {
+        if !self.crash_safe || c.unflushed {
             return Ok(());
         }
         let k = EaCodec::new(c, element_size)?;
@@ -20168,7 +20192,7 @@ impl Hdf5Writer {
         let mut m = ds.lock();
         let is_filtered = m.filter_pipeline.is_some();
         let element_size = m.datatype.element_size() as u64;
-        self.relay_ea(ds, &mut m)?;
+        self.relay_index(ds, &mut m)?;
         let c = self.ea_index(&mut m)?;
         // For a filtered dataset the chunk's stored size is encoded in the
         // `chunk_size_len`-byte field of each filtered EA entry
@@ -26229,7 +26253,7 @@ impl Hdf5Writer {
         let pipeline = m.filter_pipeline.clone();
         let chunk_bytes = geo.chunk_bytes();
         if !cut.is_trial() {
-            self.relay_ea(&ds, &mut m)?;
+            self.relay_index(&ds, &mut m)?;
         }
         // An index the file never got holds no chunk to prune.
         let Some(c) = m.chunked.as_mut().and_then(IndexState::allocated_mut) else {
@@ -26781,7 +26805,7 @@ impl Hdf5Writer {
                 }
                 return Ok(());
             }
-            Some(true) => self.relay_index_header(&mut m)?,
+            Some(true) => self.relay_index(&ds, &mut m)?,
         }
         // From here on the file may name any chunk stored by now, by an index
         // no header names yet too: a close lays that header.
@@ -28206,7 +28230,12 @@ impl Hdf5Writer {
             };
             if is_indexed {
                 let ds = self.ds(i);
-                self.relay_ea(&ds, &mut ds.lock())?;
+                let mut m = ds.lock();
+                // One the session may never change is not put at risk for it.
+                if self.header_has_room(m.obj_header_addr)? {
+                    self.relay_index(&ds, &mut m)?;
+                }
+                drop(m);
                 self.flush_dataset(i)?;
             }
         }

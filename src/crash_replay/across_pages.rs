@@ -1,8 +1,10 @@
 //! Blocks an earlier session wrote across a page end, where a kill cuts a
 //! write: what a crash-safe session writes of them.
 
+use std::io::{BufRead, BufReader};
 use std::ops::Range;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use super::{append, appended, commit, options, replay, replay_from_here, PAGE};
 use crate::format::checksum::checksum_metadata;
@@ -561,13 +563,20 @@ fn start_swmr_only(path: &Path) {
 }
 
 /// Where the page ends in the first bytes of a header there is no room to name
-/// another block, so one the session does not change stays as it is.
+/// another block, so one the session does not change stays as it is, and with
+/// it the index it names.
 #[test]
 fn a_header_a_page_end_leaves_no_room_in_survives_a_swmr_start() {
     replay("swmr-start-libhdf5", |path| {
         example("swmr_untouched_header_across_page.h5", path);
         start_swmr_only(path);
     });
+    for (sign, chunks) in [(b"BTHD", 90), (b"FAHD", 1000), (b"EAHD", 300)] {
+        replay("swmr-start-index", |path| {
+            lay_index_across(path, LibverBound::V110, (sign, 20), chunks, Some(20));
+            start_swmr_only(path);
+        });
+    }
     replay("swmr-start", |path| {
         let objects = named('g', [6, 12, 24, 40, 54, 62]);
         let timed = || {
@@ -584,6 +593,62 @@ fn a_header_a_page_end_leaves_no_room_in_survives_a_swmr_start() {
         std::fs::write(path, &image).unwrap();
         start_swmr_only(path);
     });
+}
+
+/// libhdf5 finds an index by the address the dataset's header had when it
+/// opened the dataset, and reads nothing of it before the first chunk.
+#[test]
+fn a_reader_let_in_before_a_chunk_is_written_reads_it() {
+    const READER: &str = r#"
+import sys, h5py
+with h5py.File(sys.argv[1], "r", libver="latest", swmr=True) as f:
+    d = f[sys.argv[2]]
+    print("open", flush=True)
+    sys.stdin.read()
+    print(d[int(sys.argv[3])].flat[0])
+"#;
+    let path = std::env::temp_dir().join(format!("let-in-{}.h5", std::process::id()));
+    let reads = |py: &Path, name: &str, chunk: &[u64], at: usize, len: usize| {
+        let mut writer = options().open_swmr(&path).unwrap();
+        writer.start_swmr().unwrap();
+        let mut reader = Command::new(py)
+            .args(["-I", "-c", READER])
+            .arg(&path)
+            .args([name, &at.to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = BufReader::new(reader.stdout.take().unwrap()).lines();
+        assert_eq!(said.next().unwrap().unwrap(), "open");
+        let dataset = writer.dataset_index(name).unwrap().unwrap();
+        let values = 77i32.to_le_bytes().repeat(len);
+        writer
+            .write_chunks_at(dataset, &[(chunk, &values)])
+            .unwrap();
+        writer.flush().unwrap();
+        drop(reader.stdin.take());
+        let read = said.next().map(Result::unwrap);
+        assert_eq!(read.as_deref(), Some("77"), "{name}, {chunk:?}");
+        assert!(reader.wait().unwrap().success());
+        writer.close().unwrap();
+    };
+    for py in crate::test_python::pythons("a reader let in") {
+        example("swmr_gzip_fixed_array_header_across_page.h5", &path);
+        if cfg!(feature = "deflate") {
+            reads(&py, "d", &[0], 0, 4);
+        }
+        for (sign, chunks) in [(b"BTHD", 90), (b"FAHD", 1000), (b"EAHD", 300)] {
+            for header in [None, Some(20)] {
+                lay_index_across(&path, LibverBound::V110, (sign, 20), chunks, header);
+                let file = H5File::open(&path).unwrap();
+                let start = first_column(&file.dataset("e").unwrap(), chunks);
+                file.close().unwrap();
+                reads(&py, "e", &start, chunks, 1);
+            }
+        }
+    }
+    std::fs::remove_file(&path).ok();
 }
 
 /// The header of a v2 B-tree counts the chunks, that of a fixed array names a
