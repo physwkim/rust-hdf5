@@ -662,8 +662,8 @@ impl FileAllocator {
 
     /// Where the block `[addr, addr + len)` goes when it is to hold `new_len`
     /// bytes: to the smallest space that fits, that of the block itself
-    /// counted as free. The new block is the caller's, and so is what the old
-    /// one has outside it, to release once nothing leads there.
+    /// counted as free: nothing in the file may lead to it. The new block is
+    /// the caller's, and so is what the old one has outside it, to release.
     pub(crate) fn replace(&self, addr: u64, len: u64, new_len: u64, class: FreeSpaceClass) -> u64 {
         let manager = self.manager(class, len);
         if new_len == 0 || self.kept.is_some() || self.manager(class, new_len) != manager {

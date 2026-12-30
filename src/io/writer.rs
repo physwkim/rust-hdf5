@@ -18970,17 +18970,20 @@ impl Hdf5Writer {
     /// This is the single owner of the rewrite-placement rule, mirroring
     /// libhdf5's `H5D__chunk_file_alloc` (`H5Dchunk.c`): a chunk whose stored
     /// size is unchanged is overwritten where it already lives, and one of
-    /// another size goes where freeing its block first would put it, which is
-    /// over that block when the space around it allows. Without this every
-    /// rewrite would abandon the old block and grow the file.
+    /// another size goes where freeing its block first would put it. Without
+    /// this every rewrite would abandon the old block and grow the file.
+    ///
+    /// That is over the old block where the space around it allows, unless the
+    /// file's copy of the index names it, `on_file`: a process killed before
+    /// the record there is set would leave the new bytes under the old length
+    /// and mask. Such a chunk goes to other space and its old block is free
+    /// from the record on. Where that cannot be told or must not change yet,
+    /// the old block stays as it is. For a body in its block already the
+    /// caller frees the old one.
     ///
     /// The file has the room the new block takes outside the old one before a
     /// byte of the old one changes, and has that one back when it refuses to
-    /// be written over: the chunk is as it was. Where the file's copy of the
-    /// index names the old block, `on_file`, its record there is then set to
-    /// the new one. Where it cannot be told or must not change yet, the old
-    /// block stays as it is. For a body in its block already the caller frees
-    /// the old one.
+    /// be written over: the chunk is as it was.
     ///
     /// A crash-safe session moves a filtered chunk even at the same size: its
     /// old bytes must stay readable until the index names the new ones, and
@@ -19052,7 +19055,10 @@ impl Hdf5Writer {
         };
         let mut record = on_file.record();
 
-        let addr = (self.allocator).replace(old.addr, old.nbytes, new_len, CLASS);
+        let addr = match record {
+            Some(_) => self.allocator.allocate(new_len, CLASS),
+            None => (self.allocator).replace(old.addr, old.nbytes, new_len, CLASS),
+        };
         let new = addr..addr + new_len;
         let was = old.addr..old.addr + old.nbytes;
         let of = |part: &std::ops::Range<u64>| {
@@ -19065,7 +19071,7 @@ impl Hdf5Writer {
         };
         let settled = (taken.iter())
             .try_for_each(|part| self.write_new(part.start, of(part)))
-            .and_then(|()| match record.is_some() && !taken.is_empty() {
+            .and_then(|()| match record.is_some() {
                 true => self.settle_new_blocks(),
                 false => Ok(()),
             })
@@ -19075,7 +19081,7 @@ impl Hdf5Writer {
                     return Ok(());
                 }
                 let bytes = of(&both);
-                match record.is_none() && self.handle.stages(bytes.len()) {
+                match self.handle.stages(bytes.len()) {
                     true => self.write_new(both.start, bytes),
                     false => Ok(over.write(both.start, bytes)?),
                 }

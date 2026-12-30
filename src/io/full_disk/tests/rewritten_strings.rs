@@ -240,7 +240,7 @@ fn a_refused_close_leaves_strings_given_up_readable() {
 #[test]
 fn a_kill_leaves_rewritten_strings_readable() {
     unlimited();
-    for kind in ["plain", "compact", "contiguous"] {
+    for kind in ["plain", "ea", "bt1", "compact", "contiguous"] {
         let dir = TmpDir::new("strings-kill");
         let w = create(kind, &dir.file());
         define(&w, kind);
@@ -272,14 +272,12 @@ fn a_kill_leaves_rewritten_strings_readable() {
 }
 
 /// So does one killed in a session that cuts the dataset and fills it again,
-/// each string it had not cut away; the others are of one session or none. A
-/// compressed chunk that keeps some of its rows is left out: it goes over
-/// itself in the file.
+/// each string it had not cut away; the others are of one session or none.
 #[test]
 fn a_kill_leaves_strings_appended_after_a_cut_readable() {
     unlimited();
-    let cases = [("ea", 0), ("ea", 48), ("bt1", 0), ("bt1", 48)];
-    for (kind, kept) in cases.into_iter().chain([("plain", 0), ("plain", 53)]) {
+    let kinds = ["ea", "bt1", "plain"];
+    for (kind, kept) in kinds.into_iter().flat_map(|k| [0, 48, 53].map(|n| (k, n))) {
         // A kill between the two writes of an array block, see `index_left`.
         if cfg!(feature = "threadsafe") && kind != "bt1" {
             continue;

@@ -27,8 +27,8 @@ fn chunk(r: &Hdf5Reader, name: &str, c: u64) -> IoResult<Vec<u8>> {
     r.read_slice(name, &[c * C], &[C])
 }
 
-/// A kill between any two writes leaves every chunk but the one being written
-/// as one of its writes had it, and none of before out.
+/// A kill between any two writes leaves every chunk as one of its writes had
+/// it, and none of before out.
 #[test]
 fn a_kill_loses_no_chunk_for_them() {
     unlimited();
@@ -89,9 +89,6 @@ fn a_kill_loses_no_chunk_for_them() {
                 .flat_map(|&d| used.iter().map(move |c| (d, c)))
             {
                 let mut puts = puts.iter().filter(|put| (put.0, put.1) == (name, c));
-                if puts.clone().any(|put| put.3.contains(&(i + 1))) {
-                    continue;
-                }
                 let what = format!("{seed}: {name}, chunk {c}, write {i}");
                 let got = chunk(&r, name, c).unwrap_or_else(|e| panic!("{what}: {e}"));
                 let before = match old.contains(&c) {

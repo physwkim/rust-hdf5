@@ -14,6 +14,10 @@
 - A process killed in a `crash_safe` session that rewrote strings could leave
   all strings of a block unreadable, and libhdf5 reading it without end, where
   a session without the option had written that block across a page boundary.
+- A process killed while it rewrote a compressed chunk could leave the chunk
+  unreadable, or, where one of the two was stored without its filters, with
+  wrong values and no error: the new bytes went over the old ones before the
+  index had their length. They go to other space first now, of images too.
 
 ### Changed
 
@@ -23,9 +27,20 @@
 ### Known limits
 
 - Strings rewritten at widely different lengths still grow the file, more
-  slowly: 20 compressed ones of 100 bytes to 19 KB leave 826 KiB after 320
+  slowly: 20 compressed ones of 100 bytes to 19 KB leave 827 KiB after 320
   sessions, 6,252 with 0.8.8 and 1,723 with libhdf5 1.14.6. A few such
-  strings can leave a file up to half as large again as 0.8.8 left it.
+  strings can leave a file larger than 0.8.8 did: 47 KiB where that left 30
+  was the most seen.
+- A compressed chunk rewritten at another length needs free space for its new
+  bytes while the old ones stand. On a full disk that write fails, a shorter
+  chunk's too, and the file stays as it was.
+- Worse than with 0.8.8: in a file with paged file space and `persist` false
+  every session that rewrites a compressed chunk at another length leaves one
+  stored copy of it for good, now also where the chunk only got shorter. One
+  chunk of 64 KB that only gets shorter leaves 13 MiB after 400 sessions, where
+  0.8.8 stayed at 60 KiB, and one of mixed lengths 6.0 MiB after 200, 3.1 with
+  0.8.8. With `persist` true the growth is bounded, and files without paged
+  file space do not grow this way.
 
 ## 0.8.8
 

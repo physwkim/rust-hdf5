@@ -2,6 +2,8 @@
 
 use super::file_length::end;
 use super::*;
+use crate::format::messages::filter::{Filter, FILTER_FLETCHER32};
+use crate::io::writer::ChunkBytes;
 
 pub(super) const C: u64 = 1024;
 
@@ -25,7 +27,11 @@ pub(super) fn rank(kind: &str) -> usize {
 
 /// The dataset `d` of `rows` rows, which can grow unless it is of one chunk.
 pub(super) fn define(w: &Hdf5Writer, kind: &str, rows: u64) -> IoResult<usize> {
-    let (u8s, filter) = (u8_type(), deflate());
+    define_with(w, kind, rows, deflate())
+}
+
+fn define_with(w: &Hdf5Writer, kind: &str, rows: u64, filter: FilterPipeline) -> IoResult<usize> {
+    let u8s = u8_type();
     let (dims, max) = (&[rows, 1][..rank(kind)], &[MAX, MAX][..rank(kind)]);
     let chunk = &[C, 1][..rank(kind)];
     match kind {
@@ -51,6 +57,82 @@ pub(super) fn put(w: &Hdf5Writer, kind: &str, c: u64, bytes: &[u8]) -> IoResult<
 
 fn size(path: &Path) -> u64 {
     std::fs::metadata(path).unwrap().len()
+}
+
+/// A kill between any two writes leaves a chunk as one of its writes had it:
+/// longer, shorter or stored as it is, its bytes are nowhere in the file under
+/// a length or a filter mask of others. Fletcher32 has its sum in the last
+/// bytes, and zstd takes none after its frame.
+#[test]
+fn a_kill_leaves_a_chunk_written_again_readable() {
+    unlimited();
+    let mut summed = deflate();
+    summed.filters.push(Filter {
+        id: FILTER_FLETCHER32,
+        flags: 0,
+        cd_values: Vec::new(),
+        name: None,
+    });
+    let mut filters = vec![("deflate", deflate()), ("fletcher32", summed)];
+    if cfg!(feature = "zstd") {
+        filters.push(("zstd", FilterPipeline::zstd(1)));
+    }
+    // How many bytes of each write do not compress; where all of them do not,
+    // the chunk is stored as it is.
+    let writes = [300, 500, 200, 900, C, 400, C, 100, 700, 650, 90];
+    let value = |n: usize| {
+        let mut bytes = noise(n as u64 * 5 + 4, C as usize * 2);
+        bytes.truncate(writes[n] as usize);
+        bytes.resize(C as usize, 0);
+        bytes
+    };
+    let mut lost = Vec::new();
+    for (kind, (name, filter)) in KINDS
+        .iter()
+        .flat_map(|&k| filters.iter().map(move |f| (k, f)))
+    {
+        let dir = TmpDir::new("rewritten-kill");
+        let w = create(kind, &dir.file());
+        define_with(&w, kind, C, filter.clone()).unwrap();
+        put(&w, kind, 0, &value(0)).unwrap();
+        w.close().unwrap();
+        let had = std::fs::read(dir.file()).unwrap();
+        let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+        write_uncached();
+        remember();
+        for (n, &len) in writes.iter().enumerate().skip(1) {
+            let (data, coords) = (&value(n)[..], &[0, 0][..rank(kind)]);
+            let bytes = match len {
+                C => ChunkBytes::Prefiltered {
+                    data,
+                    filter_mask: (1 << filter.filters.len()) - 1,
+                },
+                _ => ChunkBytes::Unfiltered(data),
+            };
+            w.write_chunk_at_coords_inner(at(&w, "d"), coords, bytes)
+                .unwrap();
+        }
+        w.close().unwrap();
+        let left = dir.0.join("left.h5");
+        let mut last = 0;
+        kills(had, |n, file| {
+            std::fs::write(&left, file).unwrap();
+            let r = Hdf5Reader::open(&left).unwrap();
+            let got = r.read_slice("d", &[0, 0][..rank(kind)], &[C, 1][..rank(kind)]);
+            match (got.as_ref().ok()).and_then(|got| (0..writes.len()).find(|&n| *got == value(n)))
+            {
+                Some(write) => last = write,
+                None => lost.push(format!(
+                    "{kind}, {name}: {n} writes, after {} bytes {}: {:?}",
+                    writes[last],
+                    writes.get(last + 1).unwrap_or(&0),
+                    got.map(|_| "other bytes")
+                )),
+            }
+        });
+        unlimited();
+    }
+    assert!(lost.is_empty(), "{} lost:\n{}", lost.len(), lost.join("\n"));
 }
 
 /// Sessions on end that write chunks again, or cut some off and write them
