@@ -1819,8 +1819,11 @@ impl H5FileOptions {
     /// kept in a symbol table, with paged file space, with a userblock that is
     /// not a multiple of 4096 bytes, or holding a filtered dataset with
     /// `dont_filter_partial_chunks` is refused, as is the creation of such a
-    /// dataset. A file reached through an external link is opened without the
-    /// option.
+    /// dataset: open it without the option. h5py writes old-style groups in a
+    /// file made without `libver`, so also with `fs_strategy`, and on HDF5
+    /// 2.0.0 and 2.2.0 when plain `r+` adds a group to one made with
+    /// `libver='latest'`. A file reached through an external link is opened
+    /// without the option.
     pub fn crash_safe(mut self, crash_safe: bool) -> Self {
         self.crash_safe = crash_safe;
         self
