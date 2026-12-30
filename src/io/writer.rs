@@ -18970,17 +18970,20 @@ impl Hdf5Writer {
     /// This is the single owner of the rewrite-placement rule, mirroring
     /// libhdf5's `H5D__chunk_file_alloc` (`H5Dchunk.c`): a chunk whose stored
     /// size is unchanged is overwritten where it already lives, and one of
-    /// another size goes where freeing its block first would put it, which is
-    /// over that block when the space around it allows. Without this every
-    /// rewrite would abandon the old block and grow the file.
+    /// another size goes where freeing its block first would put it. Without
+    /// this every rewrite would abandon the old block and grow the file.
+    ///
+    /// That is over the old block where the space around it allows, unless the
+    /// file's copy of the index names it, `on_file`: a process killed before
+    /// the record there is set would leave the new bytes under the old length
+    /// and mask. Such a chunk goes to other space and its old block is free
+    /// from the record on. Where that cannot be told or must not change yet,
+    /// the old block stays as it is. For a body in its block already the
+    /// caller frees the old one.
     ///
     /// The file has the room the new block takes outside the old one before a
     /// byte of the old one changes, and has that one back when it refuses to
-    /// be written over: the chunk is as it was. Where the file's copy of the
-    /// index names the old block, `on_file`, its record there is then set to
-    /// the new one. Where it cannot be told or must not change yet, the old
-    /// block stays as it is. For a body in its block already the caller frees
-    /// the old one.
+    /// be written over: the chunk is as it was.
     ///
     /// A crash-safe session moves a filtered chunk even at the same size: its
     /// old bytes must stay readable until the index names the new ones, and
@@ -19052,7 +19055,10 @@ impl Hdf5Writer {
         };
         let mut record = on_file.record();
 
-        let addr = (self.allocator).replace(old.addr, old.nbytes, new_len, CLASS);
+        let addr = match record {
+            Some(_) => self.allocator.allocate(new_len, CLASS),
+            None => (self.allocator).replace(old.addr, old.nbytes, new_len, CLASS),
+        };
         let new = addr..addr + new_len;
         let was = old.addr..old.addr + old.nbytes;
         let of = |part: &std::ops::Range<u64>| {
@@ -19065,7 +19071,7 @@ impl Hdf5Writer {
         };
         let settled = (taken.iter())
             .try_for_each(|part| self.write_new(part.start, of(part)))
-            .and_then(|()| match record.is_some() && !taken.is_empty() {
+            .and_then(|()| match record.is_some() {
                 true => self.settle_new_blocks(),
                 false => Ok(()),
             })
@@ -19075,7 +19081,7 @@ impl Hdf5Writer {
                     return Ok(());
                 }
                 let bytes = of(&both);
-                match record.is_none() && self.handle.stages(bytes.len()) {
+                match self.handle.stages(bytes.len()) {
                     true => self.write_new(both.start, bytes),
                     false => Ok(over.write(both.start, bytes)?),
                 }
@@ -19364,19 +19370,30 @@ impl Hdf5Writer {
     /// Where the listed collections have no room for `items`, give them that
     /// of the objects `ds` has given up before the heap takes more of the
     /// file: a collection left empty at the close is a hole no later session
-    /// knows. An index is written for no less than a byte to each chunk in it.
-    fn reuse_objects(&self, ds: &DatasetCell, items: &[&[u8]]) -> IoResult<()> {
+    /// knows. One that held none of the objects `replaced` counts for what is
+    /// free over half of it: the strings that replace its own need the rest.
+    /// An index is written for no less than a byte to each chunk in it, and
+    /// for half a smallest collection: waiting for more could empty one. A
+    /// crash-safe session gets no room back before its close: it writes none.
+    fn reuse_objects(
+        &self,
+        ds: &DatasetCell,
+        items: &[&[u8]],
+        replaced: &BTreeMap<u64, Vec<u16>>,
+    ) -> IoResult<()> {
         use crate::format::global_heap::{GlobalHeapCollection, GCOL_MIN_SIZE};
 
         let given_up = ds.replaced.lock().named.bytes;
-        if given_up < GCOL_MIN_SIZE as u64 {
+        if self.crash_safe || given_up < GCOL_MIN_SIZE as u64 / 2 {
             return Ok(());
         }
         let size = |len| GlobalHeapCollection::object_disk_size(&self.ctx, len);
         let largest = items.iter().map(|item| size(item.len())).max();
         let largest = largest.unwrap_or(0) + size(0);
         let need: usize = items.iter().map(|item| size(item.len())).sum::<usize>() + size(0);
-        let free = |e: &CwfsEntry| (e.free >= largest).then_some(e.free);
+        let own = |e: &CwfsEntry| replaced.is_empty() || replaced.contains_key(&e.addr);
+        let kept = |e: &CwfsEntry| if own(e) { 0 } else { e.size / 2 };
+        let free = |e: &CwfsEntry| Some(e.free.saturating_sub(kept(e))).filter(|&f| f >= largest);
         let room: usize = self.cwfs.lock().iter().filter_map(free).sum();
         if room >= need || given_up < self.chunks_indexed(ds.index) {
             return Ok(());
@@ -20358,7 +20375,7 @@ impl Hdf5Writer {
         target: AttrTarget<'_>,
         change: AttrChange<'_>,
         origin: AttrOrigin,
-        build: impl FnOnce(bool) -> IoResult<AttributeMessage>,
+        build: impl FnOnce(&BTreeMap<u64, Vec<u16>>) -> IoResult<AttributeMessage>,
     ) -> IoResult<()> {
         let (AttrChange::Write(name, ..) | AttrChange::Recreate(name) | AttrChange::Value(name)) =
             change;
@@ -20386,15 +20403,14 @@ impl Hdf5Writer {
             {
                 return Err(creation_index_error(name));
             }
-            let replaced = pos.and_then(|pos| self.attr_heap_refs(&attrs[pos]));
-            if let Some(refs) = replaced {
-                let mut held = BTreeMap::new();
+            let mut replaced = BTreeMap::new();
+            if let Some(refs) = pos.and_then(|pos| self.attr_heap_refs(&attrs[pos])) {
                 // Of one that does not read, only the space is lost.
                 let _ = self
-                    .vlen_heap_objects(refs, &mut held)
-                    .and_then(|()| self.list_collections(held.keys()));
+                    .vlen_heap_objects(refs, &mut replaced)
+                    .and_then(|()| self.list_collections(replaced.keys()));
             }
-            let mut attr = build(replaced.is_some())?;
+            let mut attr = build(&replaced)?;
             // `H5A__create` locates the type it stores (H5Aint.c:350 at eeba6ab8).
             attr.datatype = attr.datatype.into_located();
             let checked = DataspaceMessage::check_rank(attr.dataspace.dims.len())
@@ -20472,10 +20488,11 @@ impl Hdf5Writer {
                 // object, fails before `H5O__attr_write` (H5Aint.c:904-906,
                 // :930 at eeba6ab8).
                 let old = AttributeEntry::from(stored.clone());
-                if let Some(refs) = self.attr_heap_refs(&old) {
-                    self.check_heap_removal(refs)?;
-                }
-                let (image, objects) = self.vlen_string_image(values, true)?;
+                let replaced = match self.attr_heap_refs(&old) {
+                    Some(refs) => self.check_heap_removal(refs)?,
+                    None => BTreeMap::new(),
+                };
+                let (image, objects) = self.vlen_string_image(values, &replaced)?;
                 let old = self.replace_attribute_value(scope, &stored, image)?;
                 objects.keep();
                 self.release_attr_vlen(&old);
@@ -20577,8 +20594,8 @@ impl Hdf5Writer {
             &DatatypeMessage::vlen_string_utf8(),
             &DataspaceMessage::scalar(),
         );
-        self.insert_attribute_with(target, change, Created, |replacing| {
-            self.vlen_string_attribute(name, value, replacing)
+        self.insert_attribute_with(target, change, Created, |replaced| {
+            self.vlen_string_attribute(name, value, replaced)
         })
     }
 
@@ -20594,8 +20611,8 @@ impl Hdf5Writer {
         let dataspace = DataspaceMessage::extent(dims, None)?;
         let datatype = DatatypeMessage::vlen_string_utf8();
         let change = AttrChange::Write(name, &datatype, &dataspace);
-        self.insert_attribute_with(target, change, Created, |replacing| {
-            self.vlen_string_array_attribute(name, values, dataspace.clone(), replacing)
+        self.insert_attribute_with(target, change, Created, |replaced| {
+            self.vlen_string_array_attribute(name, values, dataspace.clone(), replaced)
         })
     }
 
@@ -21052,11 +21069,11 @@ impl Hdf5Writer {
         };
         let dataspace = DataspaceMessage::simple(&[lists.len() as u64]);
         let change = AttrChange::Write(DIMENSION_LIST, &datatype, &dataspace);
-        self.insert_attribute_with(target, change, Created, |replacing| {
+        self.insert_attribute_with(target, change, Created, |replaced| {
             let sa = self.ctx.sizeof_addr as usize;
             let blobs: Vec<Vec<u8>> = lists.iter().map(|l| vec![0u8; l.len() * sa]).collect();
             let items: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
-            let placements = self.insert_replacing(&items, replacing)?;
+            let placements = self.insert_replacing(&items, replaced)?;
 
             let mut data = Vec::with_capacity(lists.len() * vlen_reference_size(&self.ctx));
             let mut pending = self.pending_heap_references.lock();
@@ -21345,15 +21362,16 @@ impl Hdf5Writer {
 
     /// Fail where the removal of the heap objects `refs` name would fail
     /// before it changes anything, and have the next inserts use the free
-    /// space beside them.
-    fn check_heap_removal(&self, refs: &[u8]) -> IoResult<()> {
+    /// space beside them. Returns those objects.
+    fn check_heap_removal(&self, refs: &[u8]) -> IoResult<BTreeMap<u64, Vec<u16>>> {
         let mut objects = BTreeMap::new();
         self.vlen_heap_objects(refs, &mut objects)?;
         {
             let _cwfs = self.cwfs.lock();
             self.heap_removal(&objects)?;
         }
-        self.list_collections(objects.keys())
+        self.list_collections(objects.keys())?;
+        Ok(objects)
     }
 
     /// The vlen references attribute `entry`'s value holds, which
@@ -21470,20 +21488,25 @@ impl Hdf5Writer {
     /// The objects are the caller's to keep: those it has not marked when it
     /// drops them are removed again.
     fn insert_vlen_objects(&self, items: &[&[u8]]) -> IoResult<HeapObjects<'_>> {
-        self.insert_replacing(items, false)
+        self.insert_replacing(items, &BTreeMap::new())
     }
 
-    /// [`insert_vlen_objects`](Self::insert_vlen_objects), where with
-    /// `replacing` a fresh collection has room for the objects that will
-    /// replace these: both are in the heap until the old ones go, and what
-    /// free space a file has no later session knows (issue #10).
-    fn insert_replacing(&self, items: &[&[u8]], replacing: bool) -> IoResult<HeapObjects<'_>> {
+    /// [`insert_vlen_objects`](Self::insert_vlen_objects) in the place of
+    /// `replaced`, indices by collection. Both are in the heap until the old
+    /// ones go, and what free space a file has no later session knows (issue
+    /// #10): so the new ones go beside those where there is room, and a fresh
+    /// collection has room for what will replace them.
+    fn insert_replacing(
+        &self,
+        items: &[&[u8]],
+        replaced: &BTreeMap<u64, Vec<u16>>,
+    ) -> IoResult<HeapObjects<'_>> {
         let mut objects = HeapObjects {
             writer: self,
             placed: with_room(items.len())?,
             kept: 0,
         };
-        self.place_vlen_objects(items, &mut objects.placed, replacing && !self.swmr_active)?;
+        self.place_vlen_objects(items, &mut objects.placed, replaced)?;
         Ok(objects)
     }
 
@@ -21513,11 +21536,12 @@ impl Hdf5Writer {
         &self,
         items: &[&[u8]],
         placements: &mut Vec<(u64, u16)>,
-        replacing: bool,
+        replaced: &BTreeMap<u64, Vec<u16>>,
     ) -> IoResult<()> {
         use crate::format::global_heap::{GlobalHeapCollection, GlobalHeapObject};
 
         let objhdr = GlobalHeapCollection::object_disk_size(&self.ctx, 0);
+        let replacing = !replaced.is_empty() && !self.swmr_active;
         let mut i = 0;
 
         // Pack into listed collections while one can take the next item.
@@ -21525,7 +21549,10 @@ impl Hdf5Writer {
             let mut cwfs = self.cwfs.lock();
             while i < items.len() {
                 let need = GlobalHeapCollection::object_disk_size(&self.ctx, items[i].len());
-                let Some(pos) = cwfs.iter().position(|e| e.free >= need + objhdr) else {
+                let has_room = |e: &CwfsEntry| e.free >= need + objhdr;
+                let own = |e: &CwfsEntry| has_room(e) && replaced.contains_key(&e.addr);
+                let pos = cwfs.iter().position(own);
+                let Some(pos) = pos.or_else(|| cwfs.iter().position(has_room)) else {
                     // Second pass of libhdf5's H5F_cwfs_find_free_heap: no
                     // listed collection has room, so try to grow one in
                     // place before falling back to a fresh collection.
@@ -21608,7 +21635,10 @@ impl Hdf5Writer {
             if replacing {
                 let free = gcol.free_space_at(&self.ctx, size).unwrap_or(0);
                 let used = size - free;
-                size += (used + objhdr).saturating_sub(free);
+                let padded = size + (used + objhdr).saturating_sub(free);
+                if !self.crash_safe || padded as u64 <= PAGE {
+                    size = padded;
+                }
             }
             let encoded = gcol.encode_at_size(&self.ctx, size)?;
             let mut room = self.room();
@@ -21623,7 +21653,7 @@ impl Hdf5Writer {
             // Below two object headers not even an empty object fits.
             if !self.swmr_active {
                 if let Some(free) = gcol.free_space_at(&self.ctx, encoded.len()) {
-                    if free >= 2 * objhdr && self.packable(encoded.len()) {
+                    if free >= 2 * objhdr && self.rewritable(addr, encoded.len()) {
                         cwfs_note(&mut self.cwfs.lock(), addr, encoded.len(), free);
                     }
                 }
@@ -22236,8 +22266,8 @@ impl Hdf5Writer {
         self.vlen_heap_objects(&superseded, &mut old)?;
         self.list_collections(old.keys())?;
         let items = collected(strings.len(), strings.iter().map(|s| s.as_bytes()))?;
-        self.reuse_objects(&cell, &items)?;
-        let placements = self.insert_replacing(&items, !old.is_empty())?;
+        self.reuse_objects(&cell, &items, &old)?;
+        let placements = self.insert_replacing(&items, &old)?;
         let refs = self.vlen_references(&placements, strings.iter().map(|s| s.len()))?;
         let stores = cell.cache().stores;
         // The elements are not to name strings the file refuses.
@@ -22423,7 +22453,7 @@ impl Hdf5Writer {
             let (gcol, size) =
                 crate::io::reader::read_heap_collection_from(&self.handle, &self.ctx, addr)?;
             if let Some(free) = gcol.free_space_at(&self.ctx, size) {
-                if free >= 2 * objhdr {
+                if free >= 2 * objhdr && self.rewritable(addr, size) {
                     cwfs_note(&mut cwfs, addr, size, free);
                 }
             }
@@ -22584,16 +22614,16 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    /// Whether a collection of `len` bytes may be rewritten to take another
-    /// object: in a crash-safe session only one the allocator kept inside a
-    /// page.
-    fn packable(&self, len: usize) -> bool {
-        !self.crash_safe || len as u64 <= PAGE
+    /// Whether the collection of `len` bytes at `addr` may be rewritten: in a
+    /// crash-safe session only one inside a page, as a kill could tear the
+    /// objects still in use.
+    fn rewritable(&self, addr: u64, len: usize) -> bool {
+        !self.crash_safe || !straddles_page(addr, len as u64)
     }
 
     /// Remove the objects [`remove_heap_objects`](Self::remove_heap_objects)
-    /// put off, now that no header names them. A collection over a page stays
-    /// as it is: rewriting it could tear the objects still in use.
+    /// put off, now that no header names them, from the collections that are
+    /// [`rewritable`](Self::rewritable).
     fn apply_pending_removals(&self) -> IoResult<()> {
         let pending = std::mem::take(&mut *self.pending_removals.lock());
         if pending.is_empty() {
@@ -22601,7 +22631,7 @@ impl Hdf5Writer {
         }
         for (addr, declared, rewritten) in self.heap_removal(&pending)? {
             if let Some((image, _)) = rewritten {
-                if declared as u64 <= PAGE {
+                if self.rewritable(addr, declared) {
                     self.handle.write_at(addr, &image)?;
                 }
             }
@@ -22638,13 +22668,13 @@ impl Hdf5Writer {
         &self,
         name: &str,
         value: &str,
-        replacing: bool,
+        replaced: &BTreeMap<u64, Vec<u16>>,
     ) -> IoResult<AttributeMessage> {
         use crate::format::global_heap::encode_vlen_reference;
         use crate::format::messages::dataspace::DataspaceMessage;
         use crate::format::messages::datatype::DatatypeMessage;
 
-        let object = self.insert_replacing(&[value.as_bytes()], replacing)?;
+        let object = self.insert_replacing(&[value.as_bytes()], replaced)?;
         let seq_len = crate::format::global_heap::vlen_seq_len(value.len())?;
         let (gcol_addr, obj_idx) = object.keep()[0];
         let data = encode_vlen_reference(seq_len, gcol_addr, obj_idx as u32, &self.ctx);
@@ -22679,7 +22709,7 @@ impl Hdf5Writer {
         name: &str,
         values: &[&str],
         dataspace: DataspaceMessage,
-        replacing: bool,
+        replaced: &BTreeMap<u64, Vec<u16>>,
     ) -> IoResult<AttributeMessage> {
         use crate::format::messages::datatype::DatatypeMessage;
 
@@ -22689,7 +22719,7 @@ impl Hdf5Writer {
             "vlen_string_array_attribute values.len() must equal product(shape)"
         );
 
-        let (data, objects) = self.vlen_string_image(values, replacing)?;
+        let (data, objects) = self.vlen_string_image(values, replaced)?;
         objects.keep();
         Ok(AttributeMessage {
             name: name.to_string(),
@@ -22705,10 +22735,10 @@ impl Hdf5Writer {
     fn vlen_string_image(
         &self,
         values: &[&str],
-        replacing: bool,
+        replaced: &BTreeMap<u64, Vec<u16>>,
     ) -> IoResult<(Vec<u8>, HeapObjects<'_>)> {
         let items = collected(values.len(), values.iter().map(|v| v.as_bytes()))?;
-        let placements = self.insert_replacing(&items, replacing)?;
+        let placements = self.insert_replacing(&items, replaced)?;
         let data = self.vlen_references(&placements, values.iter().map(|v| v.len()))?;
         Ok((data, placements))
     }

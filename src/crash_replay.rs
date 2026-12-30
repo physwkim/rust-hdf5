@@ -195,6 +195,47 @@ fn variable_length_strings_survive_a_kill_anywhere() {
     });
 }
 
+/// A string goes in beside others only where a kill cannot tear those.
+#[test]
+fn rewritten_strings_survive_a_kill_anywhere() {
+    let text = |session: usize, i: usize| {
+        let letter = char::from(b'a' + ((session * 7 + i) % 26) as u8);
+        letter
+            .to_string()
+            .repeat(700 + (session * 5 + i * 3) % 8 * 90)
+    };
+    let rewrite = |options: H5FileOptions, path: &Path, session: usize, i: usize| {
+        let file = options.open_rw(path).unwrap();
+        file.dataset_writer("label")
+            .unwrap()
+            .write_vlen_strings_slice(i as u64, &[&text(session, i)])
+            .unwrap();
+        file.close().unwrap();
+    };
+    for (name, first) in [
+        ("rewritten", options()),
+        ("rewritten-mixed", H5File::options()),
+    ] {
+        replay(name, |path| {
+            let file = first.clone().create(path).unwrap();
+            file.create_appendable_vlen_dataset("label", 4, None)
+                .unwrap();
+            let all: Vec<String> = (0..12).map(|i| text(0, i)).collect();
+            let all: Vec<&str> = all.iter().map(String::as_str).collect();
+            file.append_vlen_strings("label", &all).unwrap();
+            file.close().unwrap();
+            for i in [0, 3, 6] {
+                rewrite(first.clone(), path, 1, i);
+            }
+            commit();
+            for n in 0..12 {
+                rewrite(options(), path, n + 2, n * 5 % 12);
+                commit();
+            }
+        });
+    }
+}
+
 #[test]
 fn attributes_added_and_grown_survive_a_kill_anywhere() {
     replay("attributes", |path| {

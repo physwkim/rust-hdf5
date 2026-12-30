@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A file reopened many times grew with each session that rewrote strings one
+  by one. A new string now goes where the ones before it left room. After 400
+  sessions 100 compressed strings of 300 bytes leave 50 KiB (3,261 with
+  0.8.8), six of 1,000 bytes 16 KiB (1,612) and six of 50 KB 392 KiB (39,388),
+  with `crash_safe` 638 KiB (117,381).
+- A `crash_safe` session stored a compressed chunk again and again for room it
+  gets only at the close: 80,000 rewrites of 300 bytes leave 28 MB, not 41.
+- A process killed in a `crash_safe` session that rewrote strings could leave
+  all strings of a block unreadable, and libhdf5 reading it without end, where
+  a session without the option had written that block across a page boundary.
+- A process killed while it rewrote a compressed chunk could leave the chunk
+  unreadable, or, where one of the two was stored without its filters, with
+  wrong values and no error: the new bytes went over the old ones before the
+  index had their length. They go to other space first now, of images too.
+
+### Changed
+
+- A string rewritten in a call of its own takes 35 % fewer to 16 % more
+  instructions than with 0.8.8, one of 5 KB among a hundred 24 to 50 % more.
+
+### Known limits
+
+- Strings rewritten at widely different lengths still grow the file, more
+  slowly: 20 compressed ones of 100 bytes to 19 KB leave 827 KiB after 320
+  sessions, 6,252 with 0.8.8 and 1,723 with libhdf5 1.14.6. A few such
+  strings can leave a file larger than 0.8.8 did: 47 KiB where that left 30
+  was the most seen.
+- A compressed chunk rewritten at another length needs free space for its new
+  bytes while the old ones stand. On a full disk that write fails, a shorter
+  chunk's too, and the file stays as it was.
+- Worse than with 0.8.8: in a file with paged file space and `persist` false
+  every session that rewrites a compressed chunk at another length leaves one
+  stored copy of it for good, now also where the chunk only got shorter. One
+  chunk of 64 KB that only gets shorter leaves 13 MiB after 400 sessions, where
+  0.8.8 stayed at 60 KiB, and one of mixed lengths 6.0 MiB after 200, 3.1 with
+  0.8.8. With `persist` true the growth is bounded, and files without paged
+  file space do not grow this way.
+
 ## 0.8.8
 
 ### Added
