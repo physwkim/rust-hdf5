@@ -1817,10 +1817,11 @@ impl H5FileOptions {
     /// - On a network file system, only what that file system keeps.
     ///
     /// A file with a version 0 or 1 superblock, with an old-style group, one
-    /// kept in a symbol table, with paged file space, with a userblock that is
-    /// not a multiple of 4096 bytes, or holding a filtered dataset with
-    /// `dont_filter_partial_chunks` is refused, as is the creation of such a
-    /// dataset: open it without the option. h5py writes old-style groups in a
+    /// kept in a symbol table, with a shared-message table, with paged file
+    /// space, with a userblock that is not a multiple of 4096 bytes, or holding
+    /// a filtered dataset with `dont_filter_partial_chunks` is refused, as is
+    /// the creation of such a dataset or of a file with such a table: open it
+    /// without the option. h5py writes old-style groups in a
     /// file made without `libver`, so also with `fs_strategy`, and on HDF5
     /// 2.0.0 and 2.2.0 when plain `r+` adds a group to one made with
     /// `libver='latest'`. A file reached through an external link is opened

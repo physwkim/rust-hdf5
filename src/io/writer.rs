@@ -17864,10 +17864,14 @@ impl Hdf5Writer {
             let held = self.symbol_tables.held.lock();
             held.iter().map(|scope| self.scope_path(*scope)).min()
         };
-        if let Some(group) = old_style {
+        let table = match old_style {
+            Some(group) => Some(format!("the old-style group {group}, a symbol table,")),
+            None => (self.sohm.is_some()).then(|| "the shared-message table".into()),
+        };
+        if let Some(table) = table {
             return Err(crate::io::IoError::InvalidState(format!(
-                "a crash-safe session cannot keep the old-style group {group}, a symbol \
-                 table, whole through a kill; open {} without the option",
+                "a crash-safe session cannot keep {table} whole through a kill; \
+                 open {} without the option",
                 self.path.display()
             )));
         }

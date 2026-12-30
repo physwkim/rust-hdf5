@@ -5,6 +5,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::format::messages::filter::FilterPipeline;
+use crate::format::messages::MSG_ATTRIBUTE;
+use crate::format::sohm::type_flag;
 use crate::io::file_handle::journal::{self, Op};
 use crate::{H5File, H5FileOptions};
 
@@ -793,10 +795,10 @@ fn filtered_datasets_with_unfiltered_edges_are_refused() {
     std::fs::remove_file(&path).ok();
 }
 
-/// Such a group stands in a file with a version 2 superblock too: the file
-/// space strategy or a shared message asks for that one.
+/// An old-style group stands in a file with a version 2 superblock too: the
+/// file space strategy or a shared message asks for that one.
 #[test]
-fn files_with_an_old_style_group_are_refused_and_left_as_they_are() {
+fn files_with_a_table_written_over_in_place_are_refused_and_left_as_they_are() {
     let dir = std::env::temp_dir().join(format!("old-style-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("run.h5");
@@ -866,6 +868,22 @@ fn files_with_an_old_style_group_are_refused_and_left_as_they_are() {
     }
     std::fs::copy(fixtures.join("fsm_persist_page.h5"), &path).unwrap();
     refused();
+
+    let shared = |options: H5FileOptions| {
+        let options = options.libver(crate::LibverBound::V110);
+        let attributes = type_flag(MSG_ATTRIBUTE).unwrap();
+        options.shared_messages(&[(attributes, 0)], 50, 40)
+    };
+    let for_its_table = |said: String| {
+        assert!(
+            said.contains("the shared-message table") && said.ends_with("without the option"),
+            "{said}"
+        );
+    };
+    let created = shared(options()).create(&path).map(drop);
+    for_its_table(created.unwrap_err().to_string());
+    shared(H5File::options()).create(&path).unwrap();
+    refused().into_iter().for_each(for_its_table);
     std::fs::remove_dir_all(&dir).ok();
 }
 

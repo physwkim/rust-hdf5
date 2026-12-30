@@ -46,6 +46,9 @@
 
 - A string rewritten in a call of its own takes 35 % fewer to 16 % more
   instructions than with 0.8.8, one of 5 KB among a hundred 24 to 50 % more.
+- `crash_safe` and `sync_ordered` refuse a file that holds a shared-message
+  table, and to create one: a kill while the table changed could take every
+  object from the file. h5py makes one only where asked to.
 - `crash_safe` and `sync_ordered` refuse a file that holds an old-style group,
   one kept in a symbol table, and leave it as it was: a kill while such a group
   changed could lose its names, or leave a file libhdf5 reads without end. h5py
