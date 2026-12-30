@@ -1,17 +1,18 @@
 //! A file with a structure of each kind, laid out at many places against the
 //! page ends: no change of a crash-safe session leaves one unreadable or wrong
-//! where a kill cuts a write at a page end.
+//! where a kill cuts a write at a page end, or, at one place, between two
+//! writes.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::across_pages::{append_by_swmr, fill_one_swmr, reseal};
+use super::across_pages::{append_by_swmr, fill_one_swmr, reseal, set_attr};
 use super::journal::{self, Op};
-use super::{append, options};
-use crate::format::object_header::{OCHK_SIGNATURE, OHDR_SIGNATURE};
+use super::{append, cleared, is_marked, options, PAGE};
+use crate::format::checksum::checksum_metadata;
+use crate::format::object_header::OHDR_SIGNATURE;
 use crate::{FileSpaceStrategy, H5File, H5FileOptions, LibverBound};
 
-const PAGE: usize = 4096;
 const STEP: usize = 37;
 
 fn numbers(count: usize) -> Vec<i32> {
@@ -79,6 +80,49 @@ fn lay_out(file: &H5File) {
     root.set_attr_object_reference("to_group", "group").unwrap();
 }
 
+/// The value of an attribute added in a session of its own, which goes to a
+/// block beside its object's header.
+const LATE: [i64; 40] = [7; 40];
+
+/// A header with room left is in one block, and no header is as old as now:
+/// have two in more than one, and all of them old.
+fn add_and_age(path: &Path, libver: LibverBound) {
+    let file = H5File::open_rw(path).unwrap();
+    file.set_libver_bound(libver).unwrap();
+    file.set_track_times(true).unwrap();
+    for name in ["/group", "e"] {
+        set_attr(&file, name, "late", &LATE);
+    }
+    file.close().unwrap();
+    let mut image = std::fs::read(path).unwrap();
+    let mut from = 0;
+    while let Some(at) = image[from..].windows(4).position(|w| w == OHDR_SIGNATURE) {
+        let at = from + at;
+        from = at + 4;
+        if let Some(end) = timed(&image[at..]) {
+            image[at + TIMES.start..at + TIMES.end].fill(1);
+            reseal(&mut image, &(at..at + end));
+        }
+    }
+    std::fs::write(path, image).unwrap();
+}
+
+/// Where a version 2 header has its times.
+const TIMES: std::ops::Range<usize> = 6..22;
+
+/// The length of the version 2 header block `image` begins with, if it has
+/// times.
+fn timed(image: &[u8]) -> Option<usize> {
+    let flags = image[5];
+    let at = TIMES.end + if flags & 0x10 != 0 { 4 } else { 0 };
+    let width = 1 << (flags & 3);
+    let size = image[at..at + width].iter().rev();
+    let size = size.fold(0, |size, &byte| size << 8 | usize::from(byte));
+    let end = at + width + size + 4;
+    (flags & 0x20 != 0 && image[end - 4..end] == checksum_metadata(&image[..end - 4]).to_le_bytes())
+        .then_some(end)
+}
+
 fn put(file: &H5File, name: &str, at: &[u64], value: i32) {
     let dataset = file.dataset(name).unwrap();
     dataset
@@ -96,9 +140,10 @@ enum Make {
 }
 
 const STRINGS: &str = "a string written again";
+const AGAIN: &str = "a chunk written, flushed and written again";
 
 /// Each made in a session of its own, one after the other.
-const CHANGES: [(&str, Make); 23] = [
+const CHANGES: [(&str, Make); 24] = [
     (
         "a chunk filled in by a SWMR writer",
         Make::BySwmr(|path| {
@@ -117,10 +162,30 @@ const CHANGES: [(&str, Make); 23] = [
             writer
                 .set_group_attr_string("group", "text", "abcdefghij")
                 .unwrap();
+            let late = LATE.map(|v| v << 32 | 0x5a5a);
+            writer
+                .set_group_attr_array("group", "late", &[40], &late)
+                .unwrap();
             let dataset = writer.dataset_index("e").unwrap().unwrap();
+            writer
+                .set_dataset_attr_array(dataset, "late", &[40], &late)
+                .unwrap();
+            writer.flush().unwrap();
             writer
                 .set_dataset_attr_string(dataset, "text", "abcdefghij")
                 .unwrap();
+            writer.close().unwrap();
+        }),
+    ),
+    (
+        "the only chunk of a dataset moved by a SWMR writer",
+        Make::BySwmr(|path| {
+            let mut writer = options().open_swmr(path).unwrap();
+            writer.start_swmr().unwrap();
+            let dataset = writer.dataset_index("single").unwrap().unwrap();
+            let values: Vec<u8> = (1..=32u8).map(|k| k.wrapping_mul(151)).collect();
+            writer.write_chunks_at(dataset, &[(&[0], &values)]).unwrap();
+            writer.flush().unwrap();
             writer.close().unwrap();
         }),
     ),
@@ -204,7 +269,7 @@ const CHANGES: [(&str, Make); 23] = [
         }),
     ),
     (
-        "a chunk written, flushed and written again",
+        AGAIN,
         Make::InFile(|file| {
             put(file, "e", &[3], 30);
             file.dataset("e").unwrap().flush().unwrap();
@@ -320,7 +385,12 @@ fn read(path: &Path) -> BTreeMap<String, String> {
                 "strings" | "log" => format!("{:?}", dataset.read_vlen_strings()?),
                 _ => format!("{:?}", dataset.read_raw::<i32>()?),
             };
-            let attrs = dataset.attr_names()?;
+            let mut attrs = dataset.attr_names()?;
+            for attr in &mut attrs {
+                if attr == "late" {
+                    *attr += &format!("{:?}", dataset.attr(attr)?.read_raw()?);
+                }
+            }
             Ok(format!("{:?} {values} {attrs:?}", dataset.shape()?))
         });
         found.insert(name, said(value));
@@ -328,31 +398,100 @@ fn read(path: &Path) -> BTreeMap<String, String> {
     found
 }
 
-/// The file as `h5clear -s` leaves it: a SWMR writer killed has it marked.
-fn cleared(mut image: Vec<u8>) -> Vec<u8> {
-    if image[11] != 0 {
-        image[11] = 0;
-        reseal(&mut image, &(0..48));
+/// The names of each object below the root group and the groups in it, by the
+/// address of its header.
+fn objects(image: &[u8], path: &Path) -> BTreeMap<u64, Vec<String>> {
+    let reader = crate::io::Hdf5Reader::open(path).unwrap();
+    // Where a version 2 or 3 superblock names the root group.
+    let root = u64::from_le_bytes(image[36..44].try_into().unwrap());
+    let mut found = BTreeMap::from([(root, vec!["/".to_string()])]);
+    let mut groups = vec![(root, String::new())];
+    while let Some((group, path)) = groups.pop() {
+        for (name, at) in reader.search_visit(group).unwrap().unwrap().links {
+            let name = format!("{path}/{}", String::from_utf8(name).unwrap());
+            if path.is_empty() && ["/group", "/links", "/attrs"].contains(&name.as_str()) {
+                groups.push((at, name.clone()));
+            }
+            found.entry(at).or_default().push(name);
+        }
     }
-    image
+    found
 }
 
-/// A write cut at a page end, and the file as that leaves it.
-struct Cut {
+/// What a file says: each object and attribute, and the names of each header.
+struct Said {
+    values: BTreeMap<String, String>,
+    names: BTreeMap<u64, Vec<String>>,
+}
+
+/// [`read`] of a file every part of which can be read.
+fn read_whole(path: &Path) -> Said {
+    let values = read(path);
+    for (name, value) in &values {
+        assert!(!value.contains("error: "), "{name:?} is {value}");
+    }
+    assert!(values.len() > 20, "{values:?}");
+    let names = objects(&std::fs::read(path).unwrap(), path);
+    Said { values, names }
+}
+
+/// Whether the object with its header at `at` is another in `new` than in
+/// `old`: what it says, or where its links lead.
+fn is_changed(at: u64, old: &Said, new: &Said) -> bool {
+    let Some(names) = old.names.get(&at) else {
+        return true;
+    };
+    let value = |said: &Said, name: &str| -> Vec<String> {
+        let of = |key: &str| key.split('@').next().unwrap().trim_start_matches('/') == &name[1..];
+        let values = said.values.iter().filter(|(key, _)| of(key));
+        let values = values.map(|(key, value)| key.clone() + value);
+        let within =
+            |link: &&String| link.rsplit_once('/').unwrap().0 == name.trim_end_matches('/');
+        let links = said.names.iter().flat_map(|(at, links)| {
+            let links = links.iter().filter(within).filter(|link| *link != "/");
+            links.map(move |link| format!("{link} at {at}"))
+        });
+        values.chain(links).collect()
+    };
+    new.names.get(&at) != Some(names) || value(old, &names[0]) != value(new, &names[0])
+}
+
+/// The file as a kill leaves it, in or after a write.
+struct State {
     write: String,
+    /// The header a page end cuts in its first 55 bytes.
+    header: Option<u64>,
     len: usize,
+    whole: bool,
+    /// Whether a SWMR writer had it.
+    marked: bool,
     left: Vec<u8>,
 }
 
-/// Every write of `ops` over `image` that a page end cuts in two parts which
-/// both change the file.
-fn cuts(mut image: Vec<u8>, ops: Vec<Op>) -> Vec<Cut> {
-    let mut cuts = Vec::new();
+/// Of the writes `ops` over `image` every one that a page end cuts in two
+/// parts which both change the file; and with `whole`, each of them made. And
+/// how many of the writes a page end is in.
+fn states(mut image: Vec<u8>, ops: Vec<Op>, whole: bool) -> (Vec<State>, usize) {
+    let mut met = 0;
+    let mut states = Vec::new();
+    let mut left = |write: String, header, len, whole, image: &[u8]| {
+        states.push(State {
+            write,
+            header,
+            len,
+            whole,
+            marked: is_marked(image),
+            left: cleared(image.to_vec()),
+        })
+    };
     for op in ops {
         let (at, data) = match op {
             Op::Write(at, data) => (at as usize, data),
             Op::Len(len) => {
                 image.resize(len as usize, 0);
+                if whole {
+                    left(format!("length {len}"), None, 0, true, &image);
+                }
                 continue;
             }
             _ => continue,
@@ -360,29 +499,37 @@ fn cuts(mut image: Vec<u8>, ops: Vec<Op>) -> Vec<Cut> {
         let old = image.get(at..).unwrap_or_default();
         let old = old[..old.len().min(data.len())].to_vec();
         image.resize(image.len().max(at + data.len()), 0);
-        // The known limit: a header that begins 55 bytes or less before a page
-        // end.
-        let is_header = |sign: &[u8; 4]| old.starts_with(sign);
-        let limit = match [OHDR_SIGNATURE, OCHK_SIGNATURE].iter().any(is_header) {
-            true => 55,
-            false => 0,
-        };
+        let same_len = old.len() == data.len();
         for cut in (PAGE - at % PAGE..data.len()).step_by(PAGE) {
+            met += 1;
             image[at..at + cut].copy_from_slice(&data[..cut]);
             // A block in new room is read by nothing yet.
-            let both =
-                old.len() == data.len() && old[..cut] != data[..cut] && old[cut..] != data[cut..];
-            if both && cut > limit {
-                cuts.push(Cut {
-                    write: format!("{} cut at {cut} of {}", old[..4].escape_ascii(), old.len()),
-                    len: data.len(),
-                    left: cleared(image.clone()),
-                });
+            let both = same_len && old[..cut] != data[..cut] && old[cut..] != data[cut..];
+            if both {
+                let write = format!("{} cut at {cut} of {}", old[..4].escape_ascii(), old.len());
+                let header = (cut <= 55 && old.starts_with(&OHDR_SIGNATURE)).then_some(at as u64);
+                left(write, header, data.len(), false, &image);
             }
         }
         image[at..at + data.len()].copy_from_slice(&data);
+        if whole {
+            let sign = data[..data.len().min(4)].escape_ascii();
+            left(format!("{sign} at {at}"), None, data.len(), true, &image);
+        }
     }
-    cuts
+    (states, met)
+}
+
+/// Whether every value `left` lists is the one `old` or `new` has there.
+fn is_mix(left: Option<&String>, old: Option<&String>, new: Option<&String>) -> bool {
+    let (Some(left), Some(old), Some(new)) = (left, old, new) else {
+        return false;
+    };
+    let [left, old, new] = [left, old, new].map(|said| said.split(", ").collect::<Vec<_>>());
+    let mut each = left.iter().zip(&old).zip(&new);
+    left.len() == old.len()
+        && left.len() == new.len()
+        && each.all(|((left, old), new)| left == old || left == new)
 }
 
 /// Make each change at each place and read what each cut leaves.
@@ -397,7 +544,10 @@ fn sweep(name: &str, libver: LibverBound, first: impl Fn() -> H5FileOptions) {
         std::fs::write(&state, image).unwrap();
         read(&state)
     };
-    let (mut count, mut torn) = (0, Vec::new());
+    let (mut count, mut places, mut met, mut torn) = (0, 0, 0, Vec::new());
+    // Of each change: the sessions that wrote, and the states read, between
+    // two writes and of a file a SWMR writer had.
+    let mut judged = CHANGES.map(|_| (0, 0, 0));
     for pad in (0..PAGE).step_by(step) {
         let file = first().create(&path).unwrap();
         let padding = file.create_group("padding").unwrap();
@@ -406,12 +556,15 @@ fn sweep(name: &str, libver: LibverBound, first: impl Fn() -> H5FileOptions) {
         file.close().unwrap();
         let file = H5File::open_rw(&path).unwrap();
         file.set_libver_bound(libver).unwrap();
+        file.set_track_times(true).unwrap();
         lay_out(&file);
         file.close().unwrap();
+        add_and_age(&path, libver);
+        places += 1;
         let image = std::fs::read(&path).unwrap();
-        let before = read(&path);
+        let before = read_whole(&path);
 
-        for (change, make) in CHANGES {
+        for ((change, make), judged) in CHANGES.into_iter().zip(&mut judged) {
             std::fs::write(&path, &image).unwrap();
             journal::start();
             match make {
@@ -421,25 +574,52 @@ fn sweep(name: &str, libver: LibverBound, first: impl Fn() -> H5FileOptions) {
                     file.close().unwrap();
                 }
                 // No flush of a SWMR writer writes a version 1 tree.
-                Make::BySwmr(_) if libver == LibverBound::V18 => {}
+                Make::BySwmr(_) if libver == LibverBound::V18 => {
+                    judged.0 += 1;
+                    continue;
+                }
                 Make::BySwmr(make) => make(&path),
             }
-            let cuts = cuts(image.clone(), journal::take());
-            if cuts.is_empty() {
+            let ops = journal::take();
+            judged.0 += usize::from(ops.iter().any(|op| matches!(op, Op::Write(..))));
+            let (states, ends) = states(image.clone(), ops, pad == 0);
+            met += ends;
+            if states.is_empty() {
                 continue;
             }
-            count += cuts.len();
-            let after = read(&path);
-            for Cut { write, len, left } in cuts {
-                let left = read_image(left);
+            let after = read_whole(&path);
+            for state in states {
+                let State {
+                    write,
+                    header,
+                    len,
+                    whole,
+                    ..
+                } = state;
+                // The known limit: a header the session changes that begins
+                // 55 bytes or less before a page end.
+                if header.is_some_and(|at| is_changed(at, &before, &after)) {
+                    continue;
+                }
+                count += usize::from(!whole);
+                judged.1 += usize::from(whole);
+                judged.2 += usize::from(state.marked);
+                let left = read_image(state.left);
                 let wrong = |name: &&String| {
                     // The known limit: values are written over in place, so
                     // the 16 bytes that refer to a string can be cut.
                     let in_place = *name == "strings" && change == STRINGS && len == 16;
-                    let left = left.get(*name);
-                    !in_place && left != before.get(*name) && left != after.get(*name)
+                    // Flushed, it is neither what was nor what will be.
+                    let between = *name == "e" && change == AGAIN && whole;
+                    let [left, before, after] =
+                        [&left, &before.values, &after.values].map(|said| said.get(*name));
+                    // Two chunks were written again, each beside.
+                    let some = whole && name.ends_with("_z") && is_mix(left, before, after);
+                    !in_place && !between && !some && left != before && left != after
                 };
-                let mut names = before.keys().chain(after.keys()).chain(left.keys());
+                let mut names = (before.values.keys())
+                    .chain(after.values.keys())
+                    .chain(left.keys());
                 if let Some(name) = names.find(wrong) {
                     let left = left.get(name).map(|left| left.get(..120).unwrap_or(left));
                     torn.push(format!(
@@ -449,13 +629,29 @@ fn sweep(name: &str, libver: LibverBound, first: impl Fn() -> H5FileOptions) {
             }
         }
     }
-    eprintln!("{name}: {count} cuts, {} torn", torn.len());
+    eprintln!(
+        "{name}: a page end in {met} writes, {count} cuts, {} torn",
+        torn.len()
+    );
     assert!(
         torn.is_empty(),
         "{} of {count}:\n{}",
         torn.len(),
         torn.join("\n")
     );
+    assert!(met > 0, "no write with a page end in it");
+    for ((change, make), (wrote, whole, marked)) in CHANGES.iter().zip(judged) {
+        assert_eq!(wrote, places, "sessions that wrote: {change}");
+        if libver != LibverBound::V18 || matches!(make, Make::InFile(_)) {
+            assert!(whole > 0, "no state read: {change}");
+            let by_swmr = matches!(make, Make::BySwmr(_));
+            assert_eq!(
+                marked > 0,
+                by_swmr,
+                "{marked} read of a SWMR writer: {change}"
+            );
+        }
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 
