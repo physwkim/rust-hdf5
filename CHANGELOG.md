@@ -18,6 +18,11 @@
   unreadable, or, where one of the two was stored without its filters, with
   wrong values and no error: the new bytes went over the old ones before the
   index had their length. They go to other space first now, of images too.
+- What a `crash_safe` session changed in a dataset or group was lost, and its
+  close reported nothing, where the object's header lies across a page
+  boundary: the header moved, and links and references still led to the old
+  one. It keeps its place now. A close in such a file could also be refused
+  with "this session freed overlapping blocks".
 
 ### Changed
 
@@ -26,6 +31,10 @@
 
 ### Known limits
 
+- A kill can still leave one object unreadable, with a wrong checksum, after a
+  `crash_safe` session changed it: where a page ends in the first 31 bytes of
+  its header, 55 at most. Only a session without the option, or another
+  library, puts a header there. 0.8.8 lost the change without a kill.
 - Strings rewritten at widely different lengths still grow the file, more
   slowly: 20 compressed ones of 100 bytes to 19 KB leave 827 KiB after 320
   sessions, 6,252 with 0.8.8 and 1,723 with libhdf5 1.14.6. A few such

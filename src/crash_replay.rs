@@ -8,6 +8,8 @@ use crate::format::messages::filter::FilterPipeline;
 use crate::io::file_handle::journal::{self, Op};
 use crate::{H5File, H5FileOptions};
 
+mod across_pages;
+
 thread_local! {
     static POWER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

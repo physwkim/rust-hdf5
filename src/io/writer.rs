@@ -7788,8 +7788,8 @@ struct HeaderPlacement {
     /// chunk 0 in the same block.
     size: usize,
     /// Whether the block is one the object's existing header already
-    /// occupied, which chunk 0 is then held to the size of; a fresh block is
-    /// an exact fit.
+    /// occupied, or the start of it, which chunk 0 is then held to the size
+    /// of; a fresh block is an exact fit.
     kept: bool,
     /// A continuation block of its own, `(address, size)`: what a kept block
     /// too small for every message spills into.
@@ -13652,7 +13652,8 @@ impl Hdf5Writer {
     /// chunk-0 block it already has, padded when the messages shrank and
     /// spilling into a continuation block of its own when they grew — the way
     /// `H5O__alloc_new_chunk` (H5Oalloc.c) grows a header libhdf5 cannot
-    /// extend in place. That is what keeps every object reference already in
+    /// extend in place. A crash-safe writer keeps only what of the block lies
+    /// in its first page. That is what keeps every object reference already in
     /// the file — in a reference dataset, an attribute, a `REFERENCE_LIST`,
     /// whoever wrote them — resolving after this session. The one exception is
     /// a block too small to hold even the message naming a continuation, which
@@ -13725,6 +13726,11 @@ impl Hdf5Writer {
     /// Then it is freed and the header gets a fresh block, exactly as a new
     /// object does — and the references naming it are the caller's to
     /// restamp, which the writer does for every one it registered.
+    ///
+    /// One that [may not be written over](Self::may_write_over) is given up
+    /// past its first page. Where that is too narrow in turn it is kept whole
+    /// and written over all the same: a kill can tear it, where bytes change on
+    /// both sides of the page end.
     fn place_header(
         &mut self,
         header: &ObjectHeader,
@@ -13732,16 +13738,24 @@ impl Hdf5Writer {
         kept: Option<(u64, u64)>,
     ) -> IoResult<HeaderPlacement> {
         if let Some((addr, len)) = kept {
-            // A kill cuts a write between two pages, so a crash-safe writer
-            // moves a header that two of them hold. A SWMR reader holds the
-            // address.
-            let torn = self.crash_safe && !self.swmr_active && straddles_page(addr, len);
-            let plan = usize::try_from(len)
-                .ok()
-                .filter(|_| !torn)
-                .and_then(|len| header.plan_chunks_in(format, len, &self.ctx).ok());
-            match plan {
-                Some(plan) => {
+            // The rest may be needed until chunk 0 is written, so its messages
+            // go to a block of their own. Version 1 counts in eights. A SWMR
+            // reader may be in the block as it is.
+            let cut = match self.swmr_active || self.may_write_over(addr, len) {
+                true => len,
+                false => (PAGE - addr % PAGE) & !7,
+            };
+            let fit = [cut, len].into_iter().find_map(|len| {
+                let size = usize::try_from(len).ok()?;
+                let plan = header.plan_chunks_in(format, size, &self.ctx).ok()?;
+                Some((size, plan))
+            });
+            match fit {
+                Some((size, plan)) => {
+                    let end = addr + size as u64;
+                    if end < addr + len {
+                        self.release_block(end, addr + len - end, FreeSpaceClass::Metadata);
+                    }
                     let continuation = (plan.continuation_size > 0).then(|| {
                         let size = plan.continuation_size;
                         let addr = self
@@ -13751,7 +13765,7 @@ impl Hdf5Writer {
                     });
                     return Ok(HeaderPlacement {
                         addr,
-                        size: len as usize,
+                        size,
                         kept: true,
                         continuation,
                     });
@@ -13766,9 +13780,12 @@ impl Hdf5Writer {
         }
         let plan = header.plan_chunks(format, self.chunk0_capacity(header, format), &self.ctx)?;
         let size = plan.chunk0_size + plan.continuation_size;
-        let addr = self
-            .allocator
-            .allocate(size as u64, FreeSpaceClass::Metadata);
+        // The next session then has a page of it to keep.
+        let align = match self.may_write_over(0, size as u64) {
+            true => 1,
+            false => PAGE,
+        };
+        let addr = (self.allocator).allocate_aligned(size as u64, FreeSpaceClass::Metadata, align);
         Ok(HeaderPlacement::fresh(addr, size))
     }
 
@@ -19588,7 +19605,7 @@ impl Hdf5Writer {
         let size = k
             .geo
             .dblk_size(u, sa, k.max_nelmts_bits, k.raw_elmt_size(sa));
-        if !straddles_page(old, size) {
+        if self.may_write_over(old, size) {
             return Ok(old);
         }
         self.flush_ea_block(ds, c)?;
@@ -19919,7 +19936,7 @@ impl Hdf5Writer {
             ea_alloc_refused("super block", h.sb.encoded_size(&self.ctx, bits) as u64)
         })?;
         let len = image.len() as u64;
-        let moved = self.crash_safe && !h.new && straddles_page(h.addr, len);
+        let moved = !h.new && !self.may_write_over(h.addr, len);
         let mut left = false;
         let mut addr = h.addr;
         let key = EaSpare::Sblk(h.sblk_off);
@@ -21653,7 +21670,7 @@ impl Hdf5Writer {
             // Below two object headers not even an empty object fits.
             if !self.swmr_active {
                 if let Some(free) = gcol.free_space_at(&self.ctx, encoded.len()) {
-                    if free >= 2 * objhdr && self.rewritable(addr, encoded.len()) {
+                    if free >= 2 * objhdr && self.may_write_over(addr, encoded.len() as u64) {
                         cwfs_note(&mut self.cwfs.lock(), addr, encoded.len(), free);
                     }
                 }
@@ -22453,7 +22470,7 @@ impl Hdf5Writer {
             let (gcol, size) =
                 crate::io::reader::read_heap_collection_from(&self.handle, &self.ctx, addr)?;
             if let Some(free) = gcol.free_space_at(&self.ctx, size) {
-                if free >= 2 * objhdr && self.rewritable(addr, size) {
+                if free >= 2 * objhdr && self.may_write_over(addr, size as u64) {
                     cwfs_note(&mut cwfs, addr, size, free);
                 }
             }
@@ -22614,16 +22631,17 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    /// Whether the collection of `len` bytes at `addr` may be rewritten: in a
-    /// crash-safe session only one inside a page, as a kill could tear the
-    /// objects still in use.
-    fn rewritable(&self, addr: u64, len: usize) -> bool {
-        !self.crash_safe || !straddles_page(addr, len as u64)
+    /// Whether `len` bytes at `addr` that the file may already lead to can be
+    /// written over: a kill cuts a write between two pages, so a crash-safe
+    /// writer puts what lies in two elsewhere, and has it named by a write
+    /// that lies in one.
+    fn may_write_over(&self, addr: u64, len: u64) -> bool {
+        !self.crash_safe || !straddles_page(addr, len)
     }
 
     /// Remove the objects [`remove_heap_objects`](Self::remove_heap_objects)
-    /// put off, now that no header names them, from the collections that are
-    /// [`rewritable`](Self::rewritable).
+    /// put off, now that no header names them, from the collections it
+    /// [`may_write_over`](Self::may_write_over).
     fn apply_pending_removals(&self) -> IoResult<()> {
         let pending = std::mem::take(&mut *self.pending_removals.lock());
         if pending.is_empty() {
@@ -22631,7 +22649,7 @@ impl Hdf5Writer {
         }
         for (addr, declared, rewritten) in self.heap_removal(&pending)? {
             if let Some((image, _)) = rewritten {
-                if self.rewritable(addr, declared) {
+                if self.may_write_over(addr, declared as u64) {
                     self.handle.write_at(addr, &image)?;
                 }
             }
@@ -25696,7 +25714,7 @@ impl Hdf5Writer {
             let at = blocks[chunk].0 + offset as u64;
             // A write two pages hold can be cut between the extent and the
             // checksum, which loses the header: worse than the old extent.
-            if !straddles_page(at, bytes.len() as u64) {
+            if self.may_write_over(at, bytes.len() as u64) {
                 self.handle.write_at(at, &bytes)?;
             }
         }
@@ -26517,7 +26535,7 @@ impl Hdf5Writer {
     /// there, so the one the file leads to is never written over.
     fn store_fa_dblk(&self, ds: &DatasetCell, fa: &mut FixedArrayDatasetInfo) -> IoResult<()> {
         let size = fixed_array_dblk_disk_size(&self.ctx, &fa.fa_header)?;
-        let moved = self.crash_safe && fa.fa_dblk.is_due() && straddles_page(fa.fa_dblk_addr, size);
+        let moved = fa.fa_dblk.is_due() && !self.may_write_over(fa.fa_dblk_addr, size);
         let (old, waits) = (fa.fa_dblk_addr, ds.index_waits().is_some());
         if !moved {
             return fa.fa_dblk.store(&self.ctx, &fa.fa_header, |offset, bytes| {

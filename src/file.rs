@@ -1769,7 +1769,10 @@ impl H5FileOptions {
     ///
     /// To that end a block given up in a session is not handed out again in
     /// it, the file may end up to 1 MiB past its content until it is closed,
-    /// and a created file records its free space for the next session.
+    /// and a created file records its free space for the next session. One
+    /// created without the option records it only if
+    /// [asked to](Self::file_space), and else grows in each session by the
+    /// blocks that one gives up.
     ///
     /// # What it rests on, and where it stops
     ///
@@ -1777,11 +1780,17 @@ impl H5FileOptions {
     ///   takes a kill between two page copies of a write, not within one; no
     ///   standard promises that.
     /// - A block larger than a page cannot be kept in one, so it is written
-    ///   beside the old one and its parent pointed there: an object header
-    ///   that moves, and a chunk index block that takes turns between two
-    ///   places. The file holds both, which past 8180 chunks in a dataset
-    ///   with one unlimited dimension, or 510 where the shape is fixed, is
-    ///   about as much again as the index past that point.
+    ///   beside the old one and its parent pointed there: a chunk index block
+    ///   takes turns between two places. The file holds both, which past 8180
+    ///   chunks in a dataset with one unlimited dimension, or 510 where the
+    ///   shape is fixed, is about as much again as the index past that point.
+    /// - An object header keeps its address, which references and links in the
+    ///   file name it by, and of its block what lies in the first page. The
+    ///   rest is written elsewhere first. One with too few bytes in that page
+    ///   to say where, 31 or up to 55 by what else its start stores, is written
+    ///   over in place, and a kill can tear it if bytes change on both sides of
+    ///   a page end. Only a session without the option, or another library, puts
+    ///   a header there.
     /// - A shrink takes effect at once, whether or not a commit follows: the
     ///   shorter extent is written before any chunk leaves the index. After a
     ///   kill the chunks past it may still be indexed, so growing the dataset

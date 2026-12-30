@@ -1,0 +1,225 @@
+//! Blocks an earlier session wrote across a page end, where a kill cuts a
+//! write: what a crash-safe session writes of them.
+
+use std::ops::Range;
+use std::path::Path;
+
+use super::{append, appended, commit, options, replay, replay_from_here};
+use crate::format::checksum::checksum_metadata;
+use crate::format::object_header::{OCHK_SIGNATURE, OHDR_SIGNATURE};
+use crate::{H5File, H5Type};
+
+const PAGE: usize = 4096;
+
+/// The block of an object header that holds the attribute `name`, and in it
+/// the body of its message.
+fn attribute(image: &[u8], name: &str) -> (Range<usize>, Range<usize>) {
+    let named = |w: &[u8]| w == name.as_bytes();
+    let body = image.windows(name.len()).position(named).unwrap() - 9;
+    assert_eq!((image[body - 4], image[body]), (0x0c, 3), "{name}");
+    let len = u16::from_le_bytes([image[body - 3], image[body - 2]]);
+    let signed = |at: &usize| {
+        [OHDR_SIGNATURE, OCHK_SIGNATURE].contains(&image[*at..][..4].try_into().unwrap())
+    };
+    let start = (0..body).rev().find(signed).unwrap();
+    let sealed = |end: &usize| {
+        image[end - 4..*end] == checksum_metadata(&image[start..end - 4]).to_le_bytes()
+    };
+    let end = (body..=image.len()).find(sealed).unwrap();
+    (start..end, body..body + usize::from(len))
+}
+
+fn reseal(image: &mut [u8], block: &Range<usize>) {
+    let sum = checksum_metadata(&image[block.start..block.end - 4]);
+    image[block.end - 4..block.end].copy_from_slice(&sum.to_le_bytes());
+}
+
+/// The attribute that tells the header of `name`.
+fn mark(name: &str) -> String {
+    format!("<{name}>")
+}
+
+fn named(kind: char, before: impl IntoIterator<Item = usize>) -> Vec<(String, usize)> {
+    let name = |k| (format!("{kind}{k:03}"), k);
+    before.into_iter().map(name).collect()
+}
+
+fn is_group(path: &str) -> bool {
+    path.rsplit('/').next().unwrap().starts_with('g')
+}
+
+fn create_marked(file: &H5File, name: &str) {
+    match is_group(name) {
+        true => drop(file.create_group(name).unwrap()),
+        false => appended(file, name, None),
+    }
+    set_attr(file, name, &mark(name), &[0i64]);
+}
+
+fn set_attr<T: H5Type>(file: &H5File, path: &str, name: &str, to: &[T]) {
+    if is_group(path) {
+        let group = file.root_group().group(path).unwrap();
+        group.set_attr_array_numeric(name, to).unwrap();
+    } else {
+        let dataset = file.dataset_writer(path).unwrap();
+        let attr = dataset.new_attr::<T>().shape([to.len() as u64]);
+        attr.create(name).unwrap().write_array(to).unwrap();
+    }
+}
+
+/// Create a file of `objects`, each made by `create`, which marks it, so that
+/// the page ends after so many bytes of its header. The headers of datasets go
+/// into the file before those of groups.
+fn create_across(path: &Path, objects: &[(String, usize)], create: impl Fn(&H5File, &str)) {
+    let mut pads = vec![300; objects.len()];
+    for laid_out in [false, true] {
+        let file = H5File::create(path).unwrap();
+        for ((name, _), pad) in objects.iter().zip(&pads) {
+            let before = format!("{name}-pad");
+            create_marked(&file, &before);
+            set_attr(&file, &before, "pad", &vec![0u8; *pad]);
+            create(&file, name);
+        }
+        file.close().unwrap();
+        let image = std::fs::read(path).unwrap();
+        let mut moved = 0;
+        for ((name, before), pad) in objects.iter().zip(&mut pads) {
+            let (block, _) = attribute(&image, &mark(name));
+            let more = (2 * PAGE - (block.start + moved) % PAGE - before) % PAGE;
+            assert!(!laid_out || more == 0 && block.len() > *before, "{name}");
+            *pad += more;
+            moved += more;
+        }
+    }
+}
+
+fn read_attr(file: &H5File, path: &str, name: &str) -> i64 {
+    let attr = match is_group(path) {
+        true => file.root_group().group(path).unwrap().attr(name),
+        false => file.dataset(path).unwrap().attr(name),
+    };
+    attr.unwrap().read_numeric().unwrap()
+}
+
+/// Each object is linked twice, from groups that no later session writes, so
+/// one whose header moved is found as it was.
+#[test]
+fn headers_across_a_page_survive_a_kill_anywhere() {
+    replay("headers-across", |path| {
+        let mut objects = named('d', [32, 40, 44, 50, 60, 100, 140]);
+        // Where the page ends in the first bytes, a header has no room there
+        // to name another block: a group's changes past them.
+        objects.extend(named('g', [1, 6, 7, 12, 30, 60, 90]));
+        create_across(path, &objects, create_marked);
+        let file = H5File::open_rw(path).unwrap();
+        let links = file.create_group("links").unwrap();
+        for (name, _) in &objects {
+            links.link(name, &format!("/{name}")).unwrap();
+        }
+        file.close().unwrap();
+        replay_from_here(path);
+        for n in 1..=2i64 {
+            let file = options().open_rw(path).unwrap();
+            for (name, _) in &objects {
+                if !is_group(name) {
+                    append(&file, name, n as usize, 1);
+                }
+                set_attr(&file, name, &mark(name), &[n]);
+                set_attr(&file, name, &format!("n{n}"), &[n]);
+            }
+            file.close().unwrap();
+            commit();
+            let file = H5File::open(path).unwrap();
+            for (name, _) in &objects {
+                for path in [name.clone(), format!("links/{name}")] {
+                    assert_eq!(read_attr(&file, &path, &mark(name)), n, "{path}");
+                    assert_eq!(read_attr(&file, &path, &format!("n{n}")), n, "{path}");
+                    if !is_group(name) {
+                        assert_eq!(file.dataset(&path).unwrap().shape().unwrap(), [n as u64]);
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// An object the reopen keeps by its bytes, for a message beside it that it
+/// cannot decode, has its header written in the same way.
+#[test]
+fn a_kept_header_across_a_page_keeps_its_place() {
+    let path = std::env::temp_dir().join(format!("kept-across-{}.h5", std::process::id()));
+    let objects = named('d', [40, 60, 90]);
+    create_across(&path, &objects, create_marked);
+    let file = H5File::open_rw(&path).unwrap();
+    create_marked(&file, "g");
+    let group = file.root_group().group("g").unwrap();
+    for (name, _) in &objects {
+        group.link(name, &format!("/{name}")).unwrap();
+        file.root_group().delete_link(name).unwrap();
+    }
+    file.close().unwrap();
+    let mut image = std::fs::read(&path).unwrap();
+    let (block, body) = attribute(&image, &mark("g"));
+    image[body.start] = 9;
+    reseal(&mut image, &block);
+    std::fs::write(&path, &image).unwrap();
+
+    let file = options().open_rw(&path).unwrap();
+    for (name, _) in &objects {
+        set_attr(&file, &format!("g/{name}"), &mark(name), &[7i64]);
+    }
+    file.close().unwrap();
+    let file = H5File::open(&path).unwrap();
+    for (name, _) in &objects {
+        assert_eq!(read_attr(&file, &format!("g/{name}"), &mark(name)), 7);
+    }
+    std::fs::remove_file(&path).ok();
+}
+
+/// A header that takes more than a page is given the start of one, for the
+/// next session to keep: here, the place behind the first ends a page 20 bytes
+/// into the second.
+#[test]
+fn a_header_larger_than_a_page_is_made_to_survive_a_kill() {
+    replay("made-larger", |path| {
+        let mut pad = 5000;
+        for _ in 0..2 {
+            let file = options().create(path).unwrap();
+            for (name, pad) in [("d1", pad), ("d2", 5000)] {
+                create_marked(&file, name);
+                set_attr(&file, name, "pad", &vec![0u8; pad]);
+            }
+            file.close().unwrap();
+            let image = std::fs::read(path).unwrap();
+            let (block, _) = attribute(&image, &mark("d2"));
+            pad += (2 * PAGE - 20 - block.start % PAGE) % PAGE;
+        }
+        replay_from_here(path);
+        for n in 1..=2 {
+            let file = options().open_rw(path).unwrap();
+            append(&file, "d2", n, 1);
+            file.close().unwrap();
+            commit();
+        }
+    });
+}
+
+#[test]
+fn what_a_header_gives_up_past_its_page_is_used_again() {
+    let path = std::env::temp_dir().join(format!("given-up-{}.h5", std::process::id()));
+    let file = options().create(&path).unwrap();
+    create_marked(&file, "d");
+    set_attr(&file, "d", "pad", &[0u8; 20000]);
+    file.close().unwrap();
+    let file = options().open_rw(&path).unwrap();
+    set_attr(&file, "d", &mark("d"), &[1i64]);
+    file.close().unwrap();
+    let size = || std::fs::metadata(&path).unwrap().len();
+    let had = size();
+    let file = H5File::open_rw(&path).unwrap();
+    create_marked(&file, "g");
+    set_attr(&file, "g", "pad", &[0u8; 15000]);
+    file.close().unwrap();
+    assert!(size() <= had);
+    std::fs::remove_file(&path).ok();
+}
