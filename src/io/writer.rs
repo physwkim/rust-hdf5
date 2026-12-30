@@ -6750,8 +6750,7 @@ pub struct Hdf5Writer {
     /// [`write_header_in`](Self::write_header_in).
     ///
     /// INVARIANT: an entry turns [`Dirty`](HeaderState::Dirty) only through
-    /// [`dirty_header`](Self::dirty_header) and, to be laid out anew, before
-    /// SWMR starts. The first is what every change to what the
+    /// [`dirty_header`](Self::dirty_header), which every change to what the
     /// object's header encodes reaches when it happens, its link count
     /// included, as `H5O__link_oh` marks it (H5Oint.c:816 at eeba6ab8). Close
     /// leaves a clean header where it is, so a change that misses it is not
@@ -13755,22 +13754,10 @@ impl Hdf5Writer {
         kept: Option<(u64, u64)>,
     ) -> IoResult<HeaderPlacement> {
         if let Some((addr, len)) = kept {
-            // The rest may be needed until chunk 0 is written, so its messages
-            // go to a block of their own. Version 1 counts in eights. A SWMR
-            // reader may be in the block as it is.
-            let cut = match self.swmr_active || self.may_write_over(addr, len) {
-                true => len,
-                false => (PAGE - addr % PAGE) & !7,
-            };
-            let fit = [cut, len].into_iter().find_map(|len| {
-                let size = usize::try_from(len).ok()?;
-                let plan = header.plan_chunks_in(format, size, &self.ctx).ok()?;
-                Some((size, plan))
-            });
-            match fit {
-                Some((size, plan)) => {
+            match self.plan_over(header, format, addr, len) {
+                Ok((size, plan)) => {
                     let end = addr + size as u64;
-                    if end < addr + len {
+                    if end < addr + len && !self.swmr_active {
                         self.release_block(end, addr + len - end, FreeSpaceClass::Metadata);
                     }
                     let continuation = (plan.continuation_size > 0).then(|| {
@@ -13789,10 +13776,10 @@ impl Hdf5Writer {
                 }
                 // A block a SWMR reader may be walking stays allocated, as
                 // everywhere else under `swmr_active`.
-                None if !self.swmr_active => {
+                Err(_) if !self.swmr_active => {
                     self.release_block(addr, len, FreeSpaceClass::Metadata);
                 }
-                None => {}
+                Err(_) => {}
             }
         }
         let plan = header.plan_chunks(format, self.chunk0_capacity(header, format), &self.ctx)?;
@@ -13804,6 +13791,30 @@ impl Hdf5Writer {
         };
         let addr = (self.allocator).allocate_aligned(size as u64, FreeSpaceClass::Metadata, align);
         Ok(HeaderPlacement::fresh(addr, size))
+    }
+
+    /// How much of the chunk 0 of `len` bytes at `addr` a rewrite of `header`
+    /// keeps, and how it divides. Past the page end it may be needed until
+    /// chunk 0 is written, so what is there goes to a block of its own.
+    fn plan_over(
+        &self,
+        header: &ObjectHeader,
+        format: ObjectFormat,
+        addr: u64,
+        len: u64,
+    ) -> IoResult<(usize, crate::format::object_header::ChunkPlan)> {
+        // Version 1 counts in eights.
+        let cut = match self.may_write_over(addr, len) {
+            true => len,
+            false => (PAGE - addr % PAGE) & !7,
+        };
+        let plan = |len: u64| {
+            let size = usize::try_from(len).map_err(|_| {
+                crate::io::IoError::InvalidState(format!("a {len}-byte object header chunk 0"))
+            })?;
+            Ok((size, header.plan_chunks_in(format, size, &self.ctx)?))
+        };
+        plan(cut).or_else(|_| plan(len))
     }
 
     /// The blocks a SWMR rewrite of the written header `held` describes puts
@@ -13825,12 +13836,13 @@ impl Hdf5Writer {
                 "an object header with no chunk 0".into(),
             ));
         };
-        let size = usize::try_from(len).map_err(|_| {
-            crate::io::IoError::InvalidState(format!("a {len}-byte object header chunk 0"))
-        })?;
-        let plan = header.plan_chunks_in(format, size, &self.ctx)?;
+        let (size, plan) = self.plan_over(header, format, addr, len)?;
+        // One no page holds would go elsewhere at every flush.
         let continuation = (plan.continuation_size > 0).then(|| match *rest {
-            [(cont, cont_len)] if cont_len == plan.continuation_size as u64 => {
+            [(cont, cont_len)]
+                if cont_len == plan.continuation_size as u64
+                    && (cont_len > PAGE || self.may_write_over(cont, cont_len)) =>
+            {
                 (cont, plan.continuation_size)
             }
             _ => (
@@ -28196,12 +28208,6 @@ impl Hdf5Writer {
                 let ds = self.ds(i);
                 self.relay_ea(&ds, &mut ds.lock())?;
                 self.flush_dataset(i)?;
-            }
-        }
-        // From here on none is taken apart: a reader may be in it.
-        for header in self.on_disk.lock().values_mut() {
-            if !(header.blocks.iter()).all(|&(addr, len)| self.may_write_over(addr, len)) {
-                header.state = HeaderState::Dirty;
             }
         }
         self.hold_headers(Closing::Starting, Self::write_headers_for_swmr)

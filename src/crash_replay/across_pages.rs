@@ -4,13 +4,11 @@
 use std::ops::Range;
 use std::path::Path;
 
-use super::{append, appended, commit, options, replay, replay_from_here};
+use super::{append, appended, commit, options, replay, replay_from_here, PAGE};
 use crate::format::checksum::checksum_metadata;
 use crate::format::object_header::{OCHK_SIGNATURE, OHDR_SIGNATURE};
 use crate::swmr::SwmrFileReader;
 use crate::{H5Dataset, H5File, H5FileOptions, H5Type, LibverBound};
-
-const PAGE: usize = 4096;
 
 /// The block of an object header that holds the attribute `name`, and in it
 /// the body of its message.
@@ -57,7 +55,7 @@ fn create_marked(file: &H5File, name: &str) {
     set_attr(file, name, &mark(name), &[0i64]);
 }
 
-fn set_attr<T: H5Type>(file: &H5File, path: &str, name: &str, to: &[T]) {
+pub(super) fn set_attr<T: H5Type>(file: &H5File, path: &str, name: &str, to: &[T]) {
     if is_group(path) {
         let group = file.root_group().group(path).unwrap();
         group.set_attr_array_numeric(name, to).unwrap();
@@ -72,9 +70,18 @@ fn set_attr<T: H5Type>(file: &H5File, path: &str, name: &str, to: &[T]) {
 /// the page ends after so many bytes of its header. The headers of datasets go
 /// into the file before those of groups.
 fn create_across(path: &Path, objects: &[(String, usize)], create: impl Fn(&H5File, &str)) {
+    create_across_in(path, H5File::options, objects, create);
+}
+
+fn create_across_in(
+    path: &Path,
+    options: impl Fn() -> H5FileOptions,
+    objects: &[(String, usize)],
+    create: impl Fn(&H5File, &str),
+) {
     let mut pads = vec![300; objects.len()];
     for laid_out in [false, true] {
-        let file = H5File::create(path).unwrap();
+        let file = options().create(path).unwrap();
         for ((name, _), pad) in objects.iter().zip(&pads) {
             let before = format!("{name}-pad");
             create_marked(&file, &before);
@@ -335,49 +342,76 @@ fn data_in_a_header_across_a_page_survives_a_kill_anywhere() {
     });
 }
 
-/// Create a dataset with the index of which `sign` signs a block, whose first
-/// `chunks` chunks each hold their number, and make `change` in three sessions,
-/// where the page ends `before` bytes into the last block so signed. A change
-/// leaves the shape or makes it smaller, and tells how many chunks hold their
-/// number after it.
-fn index_across(
-    name: &str,
+fn numbers(count: usize) -> Vec<i32> {
+    (0..count as i32).collect()
+}
+
+/// Create the dataset "e" with the index of which `sign` signs a block, whose
+/// first `chunks` chunks each hold their number, where the page ends `before`
+/// bytes into the last block so signed, and `header` bytes into its header.
+fn lay_index_across(
+    path: &Path,
     libver: LibverBound,
     (sign, before): (&[u8], usize),
     chunks: usize,
-    change: impl Fn(&Path, usize) -> usize,
+    header: Option<usize>,
 ) {
-    let numbers = |count: usize| (0..count as i32).collect::<Vec<_>>();
     let room = chunks as u64 + 3;
     let (shape, max) = match sign {
         b"BTHD" => (vec![room, 1], vec![None; 2]),
         b"FAHD" => (vec![room], vec![Some(room)]),
         _ => (vec![room], vec![None]),
     };
-    replay(name, |path| {
-        let mut pad = 2 * PAGE;
-        for laid_out in [false, true] {
-            let file = H5File::options().libver(libver).create(path).unwrap();
-            let padding = file.new_dataset::<u8>().shape([pad as u64]);
-            let padding = padding.create("padding").unwrap();
-            padding.write_raw(&vec![0u8; pad]).unwrap();
-            file.close().unwrap();
-            let file = H5File::open_rw(path).unwrap();
-            file.set_libver_bound(libver).unwrap();
-            let dataset = file.new_dataset::<i32>().shape(&shape).max_shape(&max);
-            let dataset = dataset.chunk(&vec![1; shape.len()]).create("e").unwrap();
-            let mut count = shape.clone();
-            count[0] = chunks as u64;
-            dataset
-                .write_slice(&vec![0; count.len()], &count, &numbers(chunks))
-                .unwrap();
-            file.close().unwrap();
-            let image = std::fs::read(path).unwrap();
-            let at = image.windows(sign.len()).rposition(|w| w == sign).unwrap();
-            let more = (2 * PAGE - at % PAGE - before) % PAGE;
-            assert!(!laid_out || more == 0, "{name}");
-            pad += more;
+    let mut pads = (2 * PAGE, 300);
+    for laid_out in [false, true] {
+        let file = H5File::options().libver(libver).create(path).unwrap();
+        let padding = file.new_dataset::<u8>().shape([pads.0 as u64]);
+        let padding = padding.create("padding").unwrap();
+        padding.write_raw(&vec![0u8; pads.0]).unwrap();
+        file.close().unwrap();
+        let file = H5File::open_rw(path).unwrap();
+        file.set_libver_bound(libver).unwrap();
+        if header.is_some() {
+            create_marked(&file, "between");
+            set_attr(&file, "between", "pad", &vec![0u8; pads.1]);
         }
+        let dataset = file.new_dataset::<i32>().shape(&shape).max_shape(&max);
+        let dataset = dataset.chunk(&vec![1; shape.len()]).create("e").unwrap();
+        let mut count = shape.clone();
+        count[0] = chunks as u64;
+        dataset
+            .write_slice(&vec![0; count.len()], &count, &numbers(chunks))
+            .unwrap();
+        if header.is_some() {
+            set_attr(&file, "e", &mark("e"), &[0i64]);
+        }
+        file.close().unwrap();
+        let image = std::fs::read(path).unwrap();
+        let at = image.windows(sign.len()).rposition(|w| w == sign).unwrap();
+        let more = (2 * PAGE - at % PAGE - before) % PAGE;
+        assert!(!laid_out || more == 0, "{path:?}");
+        pads.0 += more;
+        if let Some(before) = header {
+            let at = attribute(&image, &mark("e")).0.start + more;
+            let more = (2 * PAGE - at % PAGE - before) % PAGE;
+            assert!(!laid_out || more == 0, "{path:?}");
+            pads.1 += more;
+        }
+    }
+}
+
+/// Make `change` to a file of [`lay_index_across`] in three sessions. A change
+/// leaves the shape or makes it smaller, and tells how many chunks hold their
+/// number after it.
+fn index_across(
+    name: &str,
+    libver: LibverBound,
+    block: (&[u8], usize),
+    chunks: usize,
+    change: impl Fn(&Path, usize) -> usize,
+) {
+    replay(name, |path| {
+        lay_index_across(path, libver, block, chunks, None);
         replay_from_here(path);
         for n in 0..3 {
             let count = change(path, n);
@@ -478,6 +512,78 @@ fn a_header_across_a_page_survives_a_kill_of_a_swmr_writer() {
             8
         });
     }
+}
+
+/// A crash-safe session left few of the header's messages in the page its
+/// chunk 0 begins in, and one without the option put the others across the
+/// next page end: the checksum over the shape comes after it.
+#[test]
+fn the_rest_of_a_header_across_a_page_survives_a_kill_of_a_swmr_writer() {
+    replay("header-rest-swmr", |path| {
+        let mut pad = 2 * PAGE;
+        for laid_out in [false, true] {
+            lay_index_across(path, LibverBound::V110, (b"OHDR", 40), 8, None);
+            for (n, options) in [options(), H5File::options()].into_iter().enumerate() {
+                let file = options.open_rw(path).unwrap();
+                file.set_libver_bound(LibverBound::V110).unwrap();
+                if n == 1 {
+                    let between = file.new_dataset::<u8>().shape([pad as u64]);
+                    let between = between.create("between").unwrap();
+                    between.write_raw(&vec![0u8; pad]).unwrap();
+                }
+                set_attr(&file, "e", &mark(["cut", "rest"][n]), &[0i64]);
+                file.close().unwrap();
+            }
+            let image = std::fs::read(path).unwrap();
+            let (rest, _) = attribute(&image, &mark("rest"));
+            assert!(image[rest.start..].starts_with(&OCHK_SIGNATURE));
+            let more = (2 * PAGE - (rest.end - 4) % PAGE) % PAGE;
+            assert!(!laid_out || more == 0);
+            pad += more;
+        }
+        replay_from_here(path);
+        append_by_swmr(path, &["e"]);
+        commit();
+    });
+}
+
+fn example(name: &str, path: &Path) {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::copy(fixtures.join(name), path).unwrap();
+}
+
+fn start_swmr_only(path: &Path) {
+    replay_from_here(path);
+    let mut writer = options().open_swmr(path).unwrap();
+    writer.start_swmr().unwrap();
+    writer.close().unwrap();
+    commit();
+}
+
+/// Where the page ends in the first bytes of a header there is no room to name
+/// another block, so one the session does not change stays as it is.
+#[test]
+fn a_header_a_page_end_leaves_no_room_in_survives_a_swmr_start() {
+    replay("swmr-start-libhdf5", |path| {
+        example("swmr_untouched_header_across_page.h5", path);
+        start_swmr_only(path);
+    });
+    replay("swmr-start", |path| {
+        let objects = named('g', [6, 12, 24, 40, 54, 62]);
+        let timed = || {
+            let options = H5File::options().libver(LibverBound::V110);
+            options.track_times(true)
+        };
+        create_across_in(path, timed, &objects, create_marked);
+        let mut image = std::fs::read(path).unwrap();
+        for (name, _) in &objects {
+            let (block, _) = attribute(&image, &mark(name));
+            image[block.start + 6..][..16].fill(1);
+            reseal(&mut image, &block);
+        }
+        std::fs::write(path, &image).unwrap();
+        start_swmr_only(path);
+    });
 }
 
 /// The header of a v2 B-tree counts the chunks, that of a fixed array names a
