@@ -7,7 +7,7 @@ use std::path::Path;
 use super::{append, appended, commit, options, replay, replay_from_here};
 use crate::format::checksum::checksum_metadata;
 use crate::format::object_header::{OCHK_SIGNATURE, OHDR_SIGNATURE};
-use crate::{H5File, H5Type};
+use crate::{H5File, H5FileOptions, H5Type};
 
 const PAGE: usize = 4096;
 
@@ -174,6 +174,42 @@ fn a_kept_header_across_a_page_keeps_its_place() {
         assert_eq!(read_attr(&file, &format!("g/{name}"), &mark(name)), 7);
     }
     std::fs::remove_file(&path).ok();
+}
+
+/// Loading a header with two null messages side by side makes them one, and a
+/// close without the option writes that back.
+#[test]
+fn a_loaded_header_across_a_page_survives_a_kill_anywhere() {
+    replay("loaded-across", |path| {
+        let objects = named('d', (1..=12).map(|k| k * 18));
+        let unused = |name: &str| ["u", "v"].map(|kind| format!("{kind}{name}"));
+        create_across(path, &objects, |file, name| {
+            create_marked(file, name);
+            for unused in unused(name) {
+                set_attr(file, name, &unused, &[1i32]);
+            }
+        });
+        let mut image = std::fs::read(path).unwrap();
+        for unused in objects.iter().flat_map(|(name, _)| unused(name)) {
+            let (block, body) = attribute(&image, &unused);
+            image[body.start - 4] = 0;
+            image[body].fill(0);
+            reseal(&mut image, &block);
+        }
+        let load = |options: H5FileOptions| {
+            std::fs::write(path, &image).unwrap();
+            replay_from_here(path);
+            let file = options.open_rw(path).unwrap();
+            for (name, _) in &objects {
+                file.dataset(name).unwrap().read_raw::<i32>().unwrap();
+            }
+            file.close().unwrap();
+        };
+        load(H5File::options());
+        assert!(std::fs::read(path).unwrap() != image, "nothing to write");
+        load(options());
+        commit();
+    });
 }
 
 /// A header that takes more than a page is given the start of one, for the

@@ -28496,6 +28496,10 @@ impl Hdf5Writer {
     /// [`write_back_loaded_headers`](Self::write_back_loaded_headers) for the
     /// header at `addr`.
     fn write_back_loaded_header(&self, addr: u64) -> IoResult<()> {
+        // The header reads the same without it.
+        if self.crash_safe {
+            return Ok(());
+        }
         // A header close rewrites is not written back first.
         let adopted = self.adopted.lock().iter().position(|a| a.addr == addr);
         if adopted.is_some_and(|k| self.reattributed.lock().contains(&AttrScope::Kept(k))) {
