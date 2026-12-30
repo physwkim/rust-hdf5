@@ -8736,6 +8736,16 @@ impl Hdf5Writer {
         }
     }
 
+    /// The path of the group `scope` names, from the root.
+    fn scope_path(&self, scope: LinkScope) -> String {
+        match scope {
+            LinkScope::Root => "/".into(),
+            LinkScope::Group(gi) => {
+                format!("/{}", self.grp(gi).lock().name.trim_start_matches('/'))
+            }
+        }
+    }
+
     /// The header address of the group `scope` names.
     fn scope_header_addr(&self, scope: LinkScope) -> u64 {
         match scope {
@@ -17842,6 +17852,17 @@ impl Hdf5Writer {
                 } else {
                     "paged aggregation"
                 }
+            )));
+        }
+        let old_style = {
+            let held = self.symbol_tables.held.lock();
+            held.iter().map(|scope| self.scope_path(*scope)).min()
+        };
+        if let Some(group) = old_style {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "a crash-safe session cannot keep the old-style group {group}, a symbol \
+                 table, whole through a kill; open {} without the option",
+                self.path.display()
             )));
         }
         self.handle.write_in_order()?;
@@ -27678,6 +27699,14 @@ impl Hdf5Writer {
             self.handle.abandon();
             self.closing = Closing::Failed(why.again());
         }
+        why
+    }
+
+    /// Have `why` end the writer before it wrote anything, with the file as the
+    /// reopen found it: a close would lay its list of free space out anew.
+    pub(crate) fn end_unwritten(&mut self, why: crate::io::IoError) -> crate::io::IoError {
+        self.handle.abandon();
+        self.closing = Closing::Failed(why.again());
         why
     }
 

@@ -793,6 +793,82 @@ fn filtered_datasets_with_unfiltered_edges_are_refused() {
     std::fs::remove_file(&path).ok();
 }
 
+/// Such a group stands in a file with a version 2 superblock too: the file
+/// space strategy or a shared message asks for that one.
+#[test]
+fn files_with_an_old_style_group_are_refused_and_left_as_they_are() {
+    let dir = std::env::temp_dir().join(format!("old-style-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("run.h5");
+    // A link a symbol table cannot hold makes its group a new-style one.
+    let made = |new_style: &[&str]| {
+        let file = H5File::options()
+            .libver(crate::LibverBound::Earliest)
+            .file_space(crate::FileSpaceStrategy::FsmAggr, true, 1)
+            .create(&path)
+            .unwrap();
+        file.create_group("a").unwrap();
+        file.create_group("a/b").unwrap();
+        appended(&file, "gone", None);
+        append(&file, "gone", 0, 20);
+        file.delete_dataset("gone").unwrap();
+        for group in new_style {
+            file.create_external_link(&format!("{group}x"), "x.h5", "/")
+                .unwrap();
+        }
+        file.close().unwrap();
+    };
+    let opened: [fn(&Path) -> crate::Result<()>; 3] = [
+        |path| options().open_rw(path).map(drop),
+        |path| options().open_swmr(path).map(drop),
+        |path| H5File::options().sync_ordered(true).open_rw(path).map(drop),
+    ];
+    let refused = || {
+        let before = std::fs::read(&path).unwrap();
+        let said = opened.map(|open| {
+            journal::start();
+            let said = open(&path).unwrap_err().to_string();
+            let written = |op: &Op| matches!(op, Op::Write(..) | Op::Len(_));
+            assert!(!journal::take().iter().any(written), "written: {said}");
+            said
+        });
+        assert!(std::fs::read(&path).unwrap() == before);
+        said
+    };
+    let refused_for = |group: &str| {
+        for said in refused() {
+            assert!(
+                said.contains(&format!("the old-style group {group},"))
+                    && said.ends_with("without the option"),
+                "{said}"
+            );
+        }
+        let file = H5File::open_rw(&path).unwrap();
+        let new = format!("{}/new", group.trim_end_matches('/'));
+        file.create_group(&new).unwrap();
+        file.close().unwrap();
+        let file = H5File::open(&path).unwrap();
+        file.root_group().group(&new).unwrap();
+    };
+
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    made(&[]);
+    refused_for("/");
+    made(&["", "a/"]);
+    refused_for("/a/b");
+    made(&["", "a/", "a/b/"]);
+    for open in opened {
+        open(&path).unwrap();
+    }
+    for by_libhdf5 in ["fsm_persist.h5", "sohm_nested.h5"] {
+        std::fs::copy(fixtures.join(by_libhdf5), &path).unwrap();
+        refused_for("/");
+    }
+    std::fs::copy(fixtures.join("fsm_persist_page.h5"), &path).unwrap();
+    refused();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn a_swmr_writer_survives_a_power_cut_with_ordered_syncs() {
     POWER.set(true);

@@ -1815,10 +1815,12 @@ impl H5FileOptions {
     ///   [`sync_ordered`](Self::sync_ordered).
     /// - On a network file system, only what that file system keeps.
     ///
-    /// A file with a version 0 or 1 superblock, with paged file space, with a
-    /// userblock that is not a multiple of 4096 bytes, or holding a filtered
-    /// dataset with `dont_filter_partial_chunks` is refused, as is the creation
-    /// of such a dataset.
+    /// A file with a version 0 or 1 superblock, with an old-style group, one
+    /// kept in a symbol table, with paged file space, with a userblock that is
+    /// not a multiple of 4096 bytes, or holding a filtered dataset with
+    /// `dont_filter_partial_chunks` is refused, as is the creation of such a
+    /// dataset. A file reached through an external link is opened without the
+    /// option.
     pub fn crash_safe(mut self, crash_safe: bool) -> Self {
         self.crash_safe = crash_safe;
         self
@@ -1885,7 +1887,8 @@ impl H5FileOptions {
             writer.order_syncs()?;
         }
         if self.crash_safe || self.sync_ordered {
-            writer.enable_crash_safe()?;
+            let safe = writer.enable_crash_safe();
+            safe.map_err(|why| writer.end_unwritten(why))?;
         }
         writer.set_elink_prefix(self.elink_prefix);
         Ok(writer)
