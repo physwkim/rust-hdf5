@@ -42,6 +42,11 @@
 - A process killed while a `crash_safe` SWMR writer appended to a dataset could
   leave it unreadable where a session without the option, or another library, had
   put its header across a page boundary.
+- A process killed while a SWMR writer wrote the only chunk of a dataset, with
+  `crash_safe` or without, could leave it unreadable, with "addr overflow": the
+  file named the chunk before its end of file covered it. To rescue such a file,
+  copy it and run `h5clear -s --increment=0 FILE` as one command; `h5clear -s`
+  alone cuts the file at the old end and destroys the chunk for good.
 - With the `threadsafe` feature, reading strings while another thread wrote
   some could fail with "actual len exceeds EOA".
 

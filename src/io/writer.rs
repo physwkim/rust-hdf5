@@ -28113,6 +28113,7 @@ impl Hdf5Writer {
         let (placement, plan) = self.place_header_over(&header, format, &held)?;
         let images = self.encode_header_planned(&header, nlink, format, &placement, &plan)?;
         let ds = self.ds(index);
+        self.settle_new_blocks()?;
         if ds.index_waits().is_some() {
             // What goes to a block of its own a full disk may refuse, so it
             // goes before the index: that and chunk 0 are written over.

@@ -8,7 +8,6 @@ writes with any one of the later ones alone, or all of them but one.
 Between two commits each object must read as it did at one of them.
 """
 import faulthandler
-import itertools
 import os
 import sys
 import h5py
@@ -46,11 +45,15 @@ def value(v):
     return repr((getattr(v, "shape", None), v.tolist() if hasattr(v, "tolist") else v))
 
 
+def marked(image):
+    """Whether a SWMR writer has the file, or was killed with it."""
+    return image[8] >= 2 and image[11] != 0
+
+
 def read(image):
     """Every object, attribute and value of the file, by path."""
     with open(out, "wb") as f:
         f.write(image)
-    marked = image[8] >= 2 and image[11] != 0
     found = {}
     # libhdf5 can go round for ever in a torn heap collection.
     faulthandler.dump_traceback_later(20, exit=True)
@@ -70,7 +73,7 @@ def read(image):
             for name in obj:
                 walk(obj[name], path.rstrip("/") + "/" + name)
 
-    with h5py.File(out, "r", locking=False, libver="latest", swmr=marked) as f:
+    with h5py.File(out, "r", locking=False, libver="latest", swmr=marked(image)) as f:
         walk(f, "/")
     faulthandler.cancel_dump_traceback_later()
     return found
@@ -131,11 +134,14 @@ def power_cuts():
             pending = []
 
 
-count = 0
+judged = {"whole or cut": 0, "marked": 0, "cleared": 0, "written again": 0, "power cuts": 0}
 broken = 0
-cuts = power_cuts() if power else []
-for label, commit, state in itertools.chain(states(), cuts):
-    count += 1
+
+
+def judge(kind, label, commit, state, ours=()):
+    """Hold `state` to the commits before and after it, but for what the
+    sessions after the kill added under a name with `ours` in it."""
+    global broken
     old = commits[commit]
     new = commits[min(commit + 1, len(commits) - 1)]
     try:
@@ -143,43 +149,7 @@ for label, commit, state in itertools.chain(states(), cuts):
         wrong = [
             key
             for key in old.keys() | new.keys() | found.keys()
-            if found.get(key) != old.get(key) and found.get(key) != new.get(key)
-        ]
-        assert not wrong, f"{wrong[0]} is {str(found.get(wrong[0]))[:80]}"
-    except Exception as e:
-        broken += 1
-        if broken <= 5:
-            print(f"after commit {commit}, {label}: {type(e).__name__}: {str(e)[:200]}")
-
-
-def written_again():
-    """The states written to again: they still read as before, plus that."""
-    commit = -1
-    for k, op in enumerate(ops):
-        if op[0] == "C":
-            commit += 1
-            continue
-        path = os.path.join(again, f"{k}.h5")
-        if not os.path.exists(path):
-            continue
-        failed = os.path.join(again, f"{k}.failed")
-        yield k, commit, path, open(failed).read() if os.path.exists(failed) else None
-
-
-reopened = 0
-for k, commit, path, failed in written_again():
-    count += 1
-    reopened += 1
-    old = commits[commit]
-    new = commits[min(commit + 1, len(commits) - 1)]
-    try:
-        assert failed is None, f"not written: {failed}"
-        with open(path, "rb") as f:
-            found = read(f.read())
-        wrong = [
-            key
-            for key in old.keys() | new.keys() | found.keys()
-            if "after_kill" not in key
+            if not any(name in key for name in ours)
             and found.get(key) != old.get(key)
             and found.get(key) != new.get(key)
         ]
@@ -187,6 +157,28 @@ for k, commit, path, failed in written_again():
     except Exception as e:
         broken += 1
         if broken <= 5:
-            print(f"after commit {commit}, op {k} then written again: {type(e).__name__}: {str(e)[:200]}")
-print(f"written again {reopened}")
-print(f"states {count} broken {broken}")
+            print(f"after commit {commit}, {label}: {type(e).__name__}: {str(e)[:200]}")
+    judged[kind] += 1
+
+
+for label, commit, state in states():
+    judged["marked"] += marked(state)
+    judge("whole or cut", label, commit, state)
+for label, commit, state in power_cuts() if power else []:
+    judge("power cuts", label, commit, state)
+
+# What Rust made of the states: a file as `h5clear -s` leaves it, and each
+# written to again, which reads as before plus that.
+commit = -1
+for k, op in enumerate(ops):
+    commit += op[0] == "C"
+    for kind, ours in [("cleared", ()), ("written again", ["after_kill"])]:
+        path = os.path.join(again, f"{k}.{kind}.h5")
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                judge(kind, f"op {k} {kind}", commit, f.read(), ours)
+for failed in os.listdir(again):
+    if failed.endswith(".failed"):
+        broken += 1
+        print(failed, open(os.path.join(again, failed)).read())
+print(", ".join(f"{kind} {count}" for kind, count in judged.items()), "broken", broken)
