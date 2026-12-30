@@ -426,6 +426,17 @@ fn fill_one_swmr(path: &Path, at: usize) -> usize {
     at + 1
 }
 
+fn append_by_swmr(path: &Path, names: &[&str]) {
+    let mut writer = options().open_swmr(path).unwrap();
+    writer.start_swmr().unwrap();
+    for name in names {
+        let dataset = writer.dataset_index(name).unwrap().unwrap();
+        writer.append_frame(dataset, &7i32.to_le_bytes()).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+}
+
 /// Of 300 chunks some are in data blocks a super block names, which do not
 /// move with the blocks that are written over in place.
 #[test]
@@ -455,6 +466,18 @@ fn an_extensible_array_across_a_page_survives_a_kill_anywhere() {
     across("array-header-swmr", (b"EAHD", 64), 300, |path, n| {
         fill_one_swmr(path, 300 + n)
     });
+}
+
+/// The dataset's header holds the shape, which grows with each frame.
+#[test]
+fn a_header_across_a_page_survives_a_kill_of_a_swmr_writer() {
+    for before in [62, 78] {
+        let header = (&b"OHDR"[..], before);
+        index_across("header-swmr", LibverBound::V110, header, 8, |path, _| {
+            append_by_swmr(path, &["e"]);
+            8
+        });
+    }
 }
 
 /// The header of a v2 B-tree counts the chunks, that of a fixed array names a

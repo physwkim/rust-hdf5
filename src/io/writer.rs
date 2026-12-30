@@ -6750,7 +6750,8 @@ pub struct Hdf5Writer {
     /// [`write_header_in`](Self::write_header_in).
     ///
     /// INVARIANT: an entry turns [`Dirty`](HeaderState::Dirty) only through
-    /// [`dirty_header`](Self::dirty_header), which every change to what the
+    /// [`dirty_header`](Self::dirty_header) and, to be laid out anew, before
+    /// SWMR starts. The first is what every change to what the
     /// object's header encodes reaches when it happens, its link count
     /// included, as `H5O__link_oh` marks it (H5Oint.c:816 at eeba6ab8). Close
     /// leaves a clean header where it is, so a change that misses it is not
@@ -28194,6 +28195,12 @@ impl Hdf5Writer {
                 let ds = self.ds(i);
                 self.relay_ea(&ds, &mut ds.lock())?;
                 self.flush_dataset(i)?;
+            }
+        }
+        // From here on none is taken apart: a reader may be in it.
+        for header in self.on_disk.lock().values_mut() {
+            if !(header.blocks.iter()).all(|&(addr, len)| self.may_write_over(addr, len)) {
+                header.state = HeaderState::Dirty;
             }
         }
         self.hold_headers(Closing::Starting, Self::write_headers_for_swmr)

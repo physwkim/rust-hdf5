@@ -39,6 +39,9 @@
 - The same kill could leave chunks that read as other values without an error
   where the root of a version 1 B-tree lies across a page boundary: that node
   has no checksum. It takes a new place now.
+- A process killed while a `crash_safe` SWMR writer appended to a dataset could
+  leave it unreadable where a session without the option, or another library, had
+  put its header across a page boundary.
 - With the `threadsafe` feature, reading strings while another thread wrote
   some could fail with "actual len exceeds EOA".
 
