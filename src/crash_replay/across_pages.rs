@@ -10,7 +10,7 @@ use super::{append, appended, commit, options, replay, replay_from_here, PAGE};
 use crate::format::checksum::checksum_metadata;
 use crate::format::object_header::{OCHK_SIGNATURE, OHDR_SIGNATURE};
 use crate::swmr::SwmrFileReader;
-use crate::{H5Dataset, H5File, H5FileOptions, H5Type, LibverBound};
+use crate::{FileLocking, H5Dataset, H5File, H5FileOptions, H5Type, LibverBound};
 
 /// The block of an object header that holds the attribute `name`, and in it
 /// the body of its message.
@@ -448,7 +448,8 @@ pub(super) fn fill_one_swmr(path: &Path, at: usize) -> usize {
     file.close().unwrap();
     let mut writer = options().open_swmr(path).unwrap();
     writer.start_swmr().unwrap();
-    let mut reader = SwmrFileReader::open(path).unwrap();
+    // On Windows a reader's lock would refuse the writer's writes.
+    let mut reader = SwmrFileReader::open_with_locking(path, FileLocking::Disabled).unwrap();
     assert_eq!(reader.read_dataset::<i32>("e").unwrap()[at], 0);
     let dataset = writer.dataset_index("e").unwrap().unwrap();
     let value = (at as i32).to_le_bytes();
