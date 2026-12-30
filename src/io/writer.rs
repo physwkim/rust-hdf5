@@ -19032,7 +19032,10 @@ impl Hdf5Writer {
         let on_file = || match old {
             // Under SWMR a reader may hold an index the file no longer has.
             _ if self.swmr_active => OnFile::Unknown,
-            Some(old) if old.addr < self.named_end.get() => on_file(old),
+            Some(old) if old.addr < self.named_end.get() => match on_file(old) {
+                OnFile::Record(record) if !self.may_set(&record) => OnFile::Unknown,
+                on_file => on_file,
+            },
             _ => OnFile::Nothing,
         };
         let bytes = match body {

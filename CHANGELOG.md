@@ -23,6 +23,11 @@
   boundary: the header moved, and links and references still led to the old
   one. It keeps its place now. A close in such a file could also be refused
   with "this session freed overlapping blocks".
+- A process killed while a `crash_safe` session rewrote a compressed chunk
+  could leave the dataset unreadable, with a wrong checksum: one of fixed shape
+  from about 290 chunks on, and one of fewer chunks or with several unlimited
+  dimensions where a session without the option had put the chunk's record and
+  the checksum over it on two pages.
 
 ### Changed
 
@@ -35,6 +40,12 @@
   `crash_safe` session changed it: where a page ends in the first 31 bytes of
   its header, 55 at most. Only a session without the option, or another
   library, puts a header there. 0.8.8 lost the change without a kill.
+- As with 0.8.8, a kill can leave a dataset unreadable after a `crash_safe`
+  session changed it where a block of its chunk index lies across a page
+  boundary: with one unlimited dimension the header, the index block, or a data
+  block naming any of chunks 4 to 243, and the root of a version 1 B-tree, which
+  has no checksum, so that chunks can also read as other values without an
+  error. Only a session without the option, or another library, puts them there.
 - Strings rewritten at widely different lengths still grow the file, more
   slowly: 20 compressed ones of 100 bytes to 19 KB leave 827 KiB after 320
   sessions, 6,252 with 0.8.8 and 1,723 with libhdf5 1.14.6. A few such

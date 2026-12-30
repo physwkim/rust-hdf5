@@ -259,3 +259,77 @@ fn what_a_header_gives_up_past_its_page_is_used_again() {
     assert!(size() <= had);
     std::fs::remove_file(&path).ok();
 }
+
+/// The record of a chunk and the checksum over it are pages apart but for the
+/// last chunks of an array, here one unpaged and one paged.
+#[test]
+#[cfg(feature = "deflate")]
+fn records_across_a_page_survive_a_kill_anywhere() {
+    replay("records-across", |path| {
+        let sets = [("flat", 600), ("paged", 1100)];
+        let file = options().create(path).unwrap();
+        for (name, chunks) in sets {
+            let dataset = file.new_dataset::<i32>().shape([chunks]).chunk(&[1]);
+            let dataset = dataset.deflate(4).create(name).unwrap();
+            let values: Vec<i32> = (0..chunks as i32).collect();
+            dataset.write_raw(&values).unwrap();
+        }
+        file.close().unwrap();
+        replay_from_here(path);
+        for n in 0..4 {
+            let file = options().open_rw(path).unwrap();
+            for (name, chunks) in sets {
+                let at = [0, 280, chunks / 2, chunks - 1][n];
+                let dataset = file.dataset(name).unwrap();
+                dataset.write_slice(&[at], &[1], &[-1i32]).unwrap();
+            }
+            file.close().unwrap();
+            commit();
+        }
+    });
+}
+
+/// The record of a single chunk and the elements of a compact dataset are in
+/// the header, and go there without it: the record at a flush, the elements
+/// once the strings they replaced take up much of the file.
+#[test]
+#[cfg(feature = "deflate")]
+fn data_in_a_header_across_a_page_survives_a_kill_anywhere() {
+    use crate::format::messages::datatype::DatatypeMessage;
+    let text = "text ".repeat(4000);
+    let texts = [text.as_str(); 4];
+    replay("data-in-header", |path| {
+        let mut objects = named('c', [80, 140, 200]);
+        objects.extend(named('s', [40, 60, 80, 100, 120, 140]));
+        create_across(path, &objects, |file, name| {
+            if name.starts_with('c') {
+                let dataset = file.new_dataset::<u8>().shape([4]).compact();
+                let dataset = dataset.datatype(DatatypeMessage::vlen_string_utf8());
+                dataset.create(name).unwrap();
+            } else {
+                let dataset = file.new_dataset::<i32>().shape([8]).chunk(&[8]);
+                dataset.deflate(4).create(name).unwrap();
+            }
+            set_attr(file, name, &mark(name), &[0i64]);
+        });
+        for (n, options) in [(0, H5File::options()), (1, options()), (2, options())] {
+            let file = options.open_rw(path).unwrap();
+            for (name, _) in &objects {
+                let dataset = file.dataset(name).unwrap();
+                if name.starts_with('s') {
+                    dataset.write_raw(&[n; 8]).unwrap();
+                    dataset.flush().unwrap();
+                    continue;
+                }
+                for _ in 0..2 {
+                    dataset.write_vlen_strings_slice(0, &texts).unwrap();
+                }
+            }
+            file.close().unwrap();
+            match n {
+                0 => replay_from_here(path),
+                _ => commit(),
+            }
+        }
+    });
+}

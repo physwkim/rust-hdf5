@@ -1799,8 +1799,13 @@ impl H5FileOptions {
     ///   old extent, over the fill value where chunks were.
     /// - Under SWMR a header stays where a reader found it, so a kill can tear
     ///   one larger than a page.
-    /// - It can also tear a block of a file reopened with the option that an
-    ///   earlier session wrote across a page boundary without it.
+    /// - The chunk index of a dataset with one unlimited dimension has blocks
+    ///   that are written over in place: its header, its index block, and the
+    ///   data blocks naming chunks 4 to 243. So is the root of a version 1
+    ///   B-tree. Where a session without the option, or another library, put
+    ///   one of them across a page boundary, a kill can tear it, and chunks it
+    ///   leads to cannot be read; a B-tree of that version has no checksum, and
+    ///   they can also read as other values without an error.
     /// - Values written over in place (not appended) may be left half new.
     /// - A power cut or a kernel crash is another matter, and takes
     ///   [`sync_ordered`](Self::sync_ordered).
