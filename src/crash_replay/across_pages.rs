@@ -30,7 +30,7 @@ fn attribute(image: &[u8], name: &str) -> (Range<usize>, Range<usize>) {
     (start..end, body..body + usize::from(len))
 }
 
-fn reseal(image: &mut [u8], block: &Range<usize>) {
+pub(super) fn reseal(image: &mut [u8], block: &Range<usize>) {
     let sum = checksum_metadata(&image[block.start..block.end - 4]);
     image[block.end - 4..block.end].copy_from_slice(&sum.to_le_bytes());
 }
@@ -406,7 +406,7 @@ fn fill_one(path: &Path, at: usize) -> usize {
     at + 1
 }
 
-fn fill_one_swmr(path: &Path, at: usize) -> usize {
+pub(super) fn fill_one_swmr(path: &Path, at: usize) -> usize {
     let file = H5File::open(path).unwrap();
     let start = first_column(&file.dataset("e").unwrap(), at);
     file.close().unwrap();
@@ -426,7 +426,7 @@ fn fill_one_swmr(path: &Path, at: usize) -> usize {
     at + 1
 }
 
-fn append_by_swmr(path: &Path, names: &[&str]) {
+pub(super) fn append_by_swmr(path: &Path, names: &[&str]) {
     let mut writer = options().open_swmr(path).unwrap();
     writer.start_swmr().unwrap();
     for name in names {

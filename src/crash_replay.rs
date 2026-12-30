@@ -11,6 +11,7 @@ use crate::io::file_handle::journal::{self, Op};
 use crate::{H5File, H5FileOptions};
 
 mod across_pages;
+mod page_sweep;
 
 thread_local! {
     static POWER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
