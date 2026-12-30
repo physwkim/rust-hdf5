@@ -1769,7 +1769,10 @@ impl H5FileOptions {
     ///
     /// To that end a block given up in a session is not handed out again in
     /// it, the file may end up to 1 MiB past its content until it is closed,
-    /// and a created file records its free space for the next session.
+    /// and a created file records its free space for the next session. One
+    /// created without the option records it only if
+    /// [asked to](Self::file_space), and else grows in each session by the
+    /// blocks that one gives up.
     ///
     /// # What it rests on, and where it stops
     ///
@@ -1777,11 +1780,23 @@ impl H5FileOptions {
     ///   takes a kill between two page copies of a write, not within one; no
     ///   standard promises that.
     /// - A block larger than a page cannot be kept in one, so it is written
-    ///   beside the old one and its parent pointed there: an object header
-    ///   that moves, and a chunk index block that takes turns between two
-    ///   places. The file holds both, which past 8180 chunks in a dataset
-    ///   with one unlimited dimension, or 510 where the shape is fixed, is
-    ///   about as much again as the index past that point.
+    ///   beside the old one and its parent pointed there: a chunk index block
+    ///   takes turns between two places. The file holds both, which past 8180
+    ///   chunks in a dataset with one unlimited dimension, or 510 where the
+    ///   shape is fixed, is about as much again as the index past that point.
+    /// - An object header keeps its address, which references and links in the
+    ///   file name it by, and of its block what lies in the first page. The
+    ///   rest is written elsewhere first. One with too few bytes in that page
+    ///   to say where, 31 or up to 55 by what else its start stores, is written
+    ///   over in place, and a kill can tear it if bytes change on both sides of
+    ///   a page end. Only a session without the option, or another library, puts
+    ///   a header there.
+    /// - A dataset's only chunk is named by its header. Where that record and the
+    ///   header's checksum lie in two pages, [`H5Dataset::flush`] leaves a
+    ///   compressed chunk that took a new place to the next commit; until then
+    ///   another reader finds the old values. So it does where a block of a
+    ///   chunk index lay across a page boundary: the first change writes the
+    ///   index anew, and the next commit names it.
     /// - A shrink takes effect at once, whether or not a commit follows: the
     ///   shorter extent is written before any chunk leaves the index. After a
     ///   kill the chunks past it may still be indexed, so growing the dataset
@@ -1789,18 +1804,30 @@ impl H5FileOptions {
     ///   with a page boundary between its extent and its checksum keeps the
     ///   old extent, over the fill value where chunks were.
     /// - Under SWMR a header stays where a reader found it, so a kill can tear
-    ///   one larger than a page.
-    /// - It can also tear a block of a file reopened with the option that an
-    ///   earlier session wrote across a page boundary without it.
-    /// - Values written over in place (not appended) may be left half new.
+    ///   one larger than a page. So does the chunk index of a dataset whose
+    ///   header has too few bytes in its page, as above: a kill can tear a block
+    ///   of it that lies across a page boundary.
+    /// - Values written over in place (not appended) may be left partly new.
+    ///   One that lies across a page end can hold bytes of both, a wrong value
+    ///   that gives no error.
+    /// - Rewriting a string writes its reference over in place. A kill can tear
+    ///   one that lies across a page end: that string, and a read that covers
+    ///   it, then fails, or it reads as another string of the same length.
+    ///   Other strings and appended ones are not touched.
     /// - A power cut or a kernel crash is another matter, and takes
     ///   [`sync_ordered`](Self::sync_ordered).
     /// - On a network file system, only what that file system keeps.
     ///
-    /// A file with a version 0 or 1 superblock, with paged file space, with a
-    /// userblock that is not a multiple of 4096 bytes, or holding a filtered
-    /// dataset with `dont_filter_partial_chunks` is refused, as is the creation
-    /// of such a dataset.
+    /// A file with a version 0 or 1 superblock, with an old-style group, one
+    /// kept in a symbol table, with a shared-message table, with paged file
+    /// space, with a userblock that is not a multiple of 4096 bytes, or holding
+    /// a filtered dataset with `dont_filter_partial_chunks` is refused, as is
+    /// the creation of such a dataset or of a file with such a table: open it
+    /// without the option. h5py writes old-style groups in a
+    /// file made without `libver`, so also with `fs_strategy`, and on HDF5
+    /// 2.0.0 and 2.2.0 when plain `r+` adds a group to one made with
+    /// `libver='latest'`. A file reached through an external link is opened
+    /// without the option.
     pub fn crash_safe(mut self, crash_safe: bool) -> Self {
         self.crash_safe = crash_safe;
         self
@@ -1867,7 +1894,8 @@ impl H5FileOptions {
             writer.order_syncs()?;
         }
         if self.crash_safe || self.sync_ordered {
-            writer.enable_crash_safe()?;
+            let safe = writer.enable_crash_safe();
+            safe.map_err(|why| writer.end_unwritten(why))?;
         }
         writer.set_elink_prefix(self.elink_prefix);
         Ok(writer)

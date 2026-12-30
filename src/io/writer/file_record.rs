@@ -105,19 +105,27 @@ impl FileRecord {
         let mut put = |at: usize, bytes: &[u8]| {
             self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
         };
-        let sa = usize::from(sizeof_addr);
-        put(self.addr, &addr.to_le_bytes()[..sa]);
-        let (mut from, mut to) = (self.addr, self.addr + sa);
+        put(self.addr, &addr.to_le_bytes()[..usize::from(sizeof_addr)]);
         if let Some(form) = &self.stored {
             put(form.size, &len.to_le_bytes()[..form.size_len]);
             put(form.mask, &mask.to_le_bytes());
+        }
+        if self.summed {
+            set_checksum(&mut self.bytes);
+        }
+        self.changes(sizeof_addr)
+    }
+
+    /// What [`set`](Self::set) changes of `bytes`.
+    fn changes(&self, sizeof_addr: u8) -> std::ops::Range<usize> {
+        let (mut from, mut to) = (self.addr, self.addr + usize::from(sizeof_addr));
+        if let Some(form) = &self.stored {
             (from, to) = (from.min(form.size), to.max(form.mask + 4));
         }
-        if !self.summed {
-            return from..to;
+        match self.summed {
+            true => from..self.bytes.len(),
+            false => from..to,
         }
-        set_checksum(&mut self.bytes);
-        from..self.bytes.len()
     }
 }
 
@@ -314,6 +322,12 @@ impl Hdf5Writer {
         Ok(Some((blocks[chunk].0, chunks.swap_remove(chunk), end)))
     }
 
+    /// Whether `record` may be set where it is.
+    pub(super) fn may_set(&self, record: &FileRecord) -> bool {
+        let set = record.changes(self.ctx.sizeof_addr);
+        self.may_write_over(record.at + set.start as u64, set.len() as u64)
+    }
+
     /// Have the header the file has of the compact dataset `ds` hold the
     /// elements as they are now. Returns whether nothing in the file holds
     /// others.
@@ -327,17 +341,19 @@ impl Hdf5Writer {
             Ok(None) => return true,
             Err(_) => return false,
         };
-        if self.settle_new_blocks().is_err() {
+        let mut end = start + elements.len();
+        if has_checksum(&bytes) {
+            end = bytes.len();
+        }
+        let at = at + start as u64;
+        if !self.may_write_over(at, (end - start) as u64) || self.settle_new_blocks().is_err() {
             return false;
         }
         let had = bytes[start..].to_vec();
-        let mut end = start + elements.len();
-        bytes[start..end].copy_from_slice(elements);
+        bytes[start..start + elements.len()].copy_from_slice(elements);
         if has_checksum(&bytes) {
-            end = bytes.len();
             set_checksum(&mut bytes);
         }
-        let at = at + start as u64;
         self.handle.fence();
         let written = self.handle.write_through(at, &bytes[start..end]);
         if written.is_err() {
@@ -382,7 +398,9 @@ impl Hdf5Writer {
         if record.block(sa).0 == sc.data_addr {
             return true;
         }
-        if sc.data_addr != UNDEF_ADDR && self.settle_new_blocks().is_err() {
+        if !self.may_set(&record)
+            || (sc.data_addr != UNDEF_ADDR && self.settle_new_blocks().is_err())
+        {
             return false;
         }
         let had = record.bytes.clone();

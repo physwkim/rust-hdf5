@@ -118,7 +118,9 @@ impl FaBlock {
 
     /// Count the whole block, every page created so far, as what the file
     /// lacks: it is about to go to an address that has none of it.
-    pub(crate) fn touch_all(&mut self) {
+    /// It names the header at `header_addr`.
+    pub(crate) fn touch_all(&mut self, header_addr: u64) {
+        self.entries.header_addr = header_addr;
         match &mut self.pages {
             Pages::Unpaged { changed } => *changed = true,
             Pages::Paged {

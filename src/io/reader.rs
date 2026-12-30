@@ -5697,6 +5697,11 @@ impl Hdf5Reader {
         self.datasets.held_at(position)
     }
 
+    /// Have a live view read up to `eof` from here on.
+    pub(crate) fn hold_live_end(&mut self, eof: u64) {
+        self.handle.hold_reads(self.handle.base() + eof);
+    }
+
     pub(crate) fn live_parts(&self) -> (&FileHandle, &FileMeta) {
         (&self.handle, &self.meta)
     }

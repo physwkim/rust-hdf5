@@ -5,8 +5,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::format::messages::filter::FilterPipeline;
+use crate::format::messages::MSG_ATTRIBUTE;
+use crate::format::sohm::type_flag;
 use crate::io::file_handle::journal::{self, Op};
 use crate::{H5File, H5FileOptions};
+
+mod across_pages;
+mod page_sweep;
+
+const PAGE: usize = 4096;
 
 thread_local! {
     static POWER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -49,7 +56,7 @@ fn replay(name: &str, workload: impl FnOnce(&Path)) {
     out.flush().unwrap();
     let again = dir.join("again");
     std::fs::create_dir_all(&again).unwrap();
-    written_again(&ops, &again);
+    let judged = written_again(&ops, &again);
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/crash_replay.py");
     for py in pythons {
         let run = std::process::Command::new(&py)
@@ -61,23 +68,44 @@ fn replay(name: &str, workload: impl FnOnce(&Path)) {
         let said = String::from_utf8_lossy(&run.stdout);
         eprintln!("{name}: {said}");
         assert!(
-            run.status.success() && said.trim_end().ends_with(" broken 0"),
-            "{said}{}",
+            run.status.success() && said.trim_end().ends_with(&format!("{judged} broken 0")),
+            "{said}not {judged}\n{}",
             String::from_utf8_lossy(&run.stderr)
         );
     }
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The file as `h5clear -s` leaves it: a SWMR writer killed has it marked.
+fn cleared(mut image: Vec<u8>) -> Vec<u8> {
+    if is_marked(&image) {
+        image[11] = 0;
+        across_pages::reseal(&mut image, &(0..48));
+    }
+    image
+}
+
+fn is_marked(image: &[u8]) -> bool {
+    image[8] >= 2 && image[11] != 0
+}
+
 /// Take each state a kill after the first commit can leave, and write to it in
-/// two more sessions, as the next writer of the file does.
-fn written_again(ops: &[Op], dir: &Path) {
+/// two more sessions, as the next writer of the file does. How many states of
+/// each kind the script has to have read.
+fn written_again(ops: &[Op], dir: &Path) -> String {
     let mut image = Vec::new();
     let mut committed = false;
+    let (mut states, mut marked, mut opened, mut again) = (0, 0, 0, 0);
+    let (mut power, mut pending) = (0, 0);
     for (k, op) in ops.iter().enumerate() {
         match op {
             Op::Write(at, data) => {
                 let (at, end) = (*at as usize, *at as usize + data.len());
+                if committed {
+                    let cuts = (PAGE - at % PAGE..data.len()).step_by(PAGE).count();
+                    states += cuts;
+                    marked += cuts * usize::from(is_marked(&image));
+                }
                 if image.len() < end {
                     image.resize(end, 0);
                 }
@@ -88,15 +116,24 @@ fn written_again(ops: &[Op], dir: &Path) {
                 committed = true;
                 continue;
             }
-            Op::Sync => continue,
+            Op::Sync => {
+                power += 2 * std::mem::take(&mut pending) * usize::from(committed);
+                continue;
+            }
         }
-        // A file marked as being written is opened by nothing but a SWMR
-        // reader until `h5clear -s`.
-        if !committed || image.get(11).is_none_or(|&marks| marks != 0) {
+        pending += 1;
+        if !committed {
             continue;
         }
-        let path = dir.join(format!("{k}.h5"));
-        std::fs::write(&path, &image).unwrap();
+        states += 1;
+        let path = dir.join(format!("{k}.written again.h5"));
+        if is_marked(&image) {
+            marked += 1;
+            opened += 1;
+            std::fs::write(dir.join(format!("{k}.cleared.h5")), cleared(image.clone())).unwrap();
+        }
+        again += 1;
+        std::fs::write(&path, cleared(image.clone())).unwrap();
         for session in 0..2 {
             let write = || -> crate::Result<()> {
                 let file = options().open_rw(&path)?;
@@ -110,12 +147,18 @@ fn written_again(ops: &[Op], dir: &Path) {
                 file.close()
             };
             if let Err(e) = write() {
-                // The script counts a state left here unwritten.
+                // The script counts it broken.
                 std::fs::write(dir.join(format!("{k}.failed")), e.to_string()).unwrap();
                 break;
             }
         }
     }
+    power += 2 * pending * usize::from(committed);
+    let power = if POWER.get() { power } else { 0 };
+    format!(
+        "whole or cut {states}, marked {marked}, cleared {opened}, written again {again}, \
+         power cuts {power}"
+    )
 }
 
 /// Create the file, commit, then `sessions` reopenings that each commit.
@@ -613,6 +656,45 @@ fn moved_index_blocks_are_shrunk_and_deleted() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The dataset's header itself names its one chunk, which goes elsewhere when
+/// it no longer fits its place: the superblock covers it by then.
+#[test]
+fn a_single_chunk_a_swmr_writer_moves_survives_a_kill_anywhere() {
+    replay("swmr-single-chunk", |path| {
+        let file = options()
+            .libver(crate::LibverBound::V110)
+            .create(path)
+            .unwrap();
+        for name in ["first", "again"] {
+            let dataset = file.new_dataset::<i32>().shape([512]).chunk(&[512]);
+            let dataset = match cfg!(feature = "deflate") {
+                true => dataset.deflate(4),
+                false => dataset,
+            };
+            let dataset = dataset.create(name).unwrap();
+            if name == "again" {
+                dataset.write_raw(&[1; 512]).unwrap();
+            }
+        }
+        file.close().unwrap();
+        let mut writer = options().open_swmr(path).unwrap();
+        writer.start_swmr().unwrap();
+        commit();
+        for n in 1..5i32 {
+            let values = (0..512).flat_map(|i| (i % (n * 90) * 40_503 * n).to_le_bytes());
+            let values: Vec<u8> = values.collect();
+            for name in ["first", "again"] {
+                let dataset = writer.dataset_index(name).unwrap().unwrap();
+                writer.write_chunks_at(dataset, &[(&[0], &values)]).unwrap();
+                writer.flush().unwrap();
+                commit();
+            }
+        }
+        writer.close().unwrap();
+        commit();
+    });
+}
+
 #[test]
 fn a_swmr_writer_past_a_page_of_index_survives_a_kill_anywhere() {
     replay("large-swmr", |path| {
@@ -789,6 +871,98 @@ fn filtered_datasets_with_unfiltered_edges_are_refused() {
     refused(options().open_rw(&path).map(drop));
     assert!(std::fs::read(&path).unwrap() == before);
     std::fs::remove_file(&path).ok();
+}
+
+/// An old-style group stands in a file with a version 2 superblock too: the
+/// file space strategy or a shared message asks for that one.
+#[test]
+fn files_with_a_table_written_over_in_place_are_refused_and_left_as_they_are() {
+    let dir = std::env::temp_dir().join(format!("old-style-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("run.h5");
+    // A link a symbol table cannot hold makes its group a new-style one.
+    let made = |new_style: &[&str]| {
+        let file = H5File::options()
+            .libver(crate::LibverBound::Earliest)
+            .file_space(crate::FileSpaceStrategy::FsmAggr, true, 1)
+            .create(&path)
+            .unwrap();
+        file.create_group("a").unwrap();
+        file.create_group("a/b").unwrap();
+        appended(&file, "gone", None);
+        append(&file, "gone", 0, 20);
+        file.delete_dataset("gone").unwrap();
+        for group in new_style {
+            file.create_external_link(&format!("{group}x"), "x.h5", "/")
+                .unwrap();
+        }
+        file.close().unwrap();
+    };
+    let opened: [fn(&Path) -> crate::Result<()>; 3] = [
+        |path| options().open_rw(path).map(drop),
+        |path| options().open_swmr(path).map(drop),
+        |path| H5File::options().sync_ordered(true).open_rw(path).map(drop),
+    ];
+    let refused = || {
+        let before = std::fs::read(&path).unwrap();
+        let said = opened.map(|open| {
+            journal::start();
+            let said = open(&path).unwrap_err().to_string();
+            let written = |op: &Op| matches!(op, Op::Write(..) | Op::Len(_));
+            assert!(!journal::take().iter().any(written), "written: {said}");
+            said
+        });
+        assert!(std::fs::read(&path).unwrap() == before);
+        said
+    };
+    let refused_for = |group: &str| {
+        for said in refused() {
+            assert!(
+                said.contains(&format!("the old-style group {group},"))
+                    && said.ends_with("without the option"),
+                "{said}"
+            );
+        }
+        let file = H5File::open_rw(&path).unwrap();
+        let new = format!("{}/new", group.trim_end_matches('/'));
+        file.create_group(&new).unwrap();
+        file.close().unwrap();
+        let file = H5File::open(&path).unwrap();
+        file.root_group().group(&new).unwrap();
+    };
+
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    made(&[]);
+    refused_for("/");
+    made(&["", "a/"]);
+    refused_for("/a/b");
+    made(&["", "a/", "a/b/"]);
+    for open in opened {
+        open(&path).unwrap();
+    }
+    for by_libhdf5 in ["fsm_persist.h5", "sohm_nested.h5"] {
+        std::fs::copy(fixtures.join(by_libhdf5), &path).unwrap();
+        refused_for("/");
+    }
+    std::fs::copy(fixtures.join("fsm_persist_page.h5"), &path).unwrap();
+    refused();
+
+    let shared = |options: H5FileOptions| {
+        let options = options.libver(crate::LibverBound::V110);
+        let attributes = type_flag(MSG_ATTRIBUTE).unwrap();
+        options.shared_messages(&[(attributes, 0)], 50, 40)
+    };
+    let for_its_table = |said: String| {
+        assert!(
+            said.contains("the shared-message table") && said.ends_with("without the option"),
+            "{said}"
+        );
+    };
+    let created = shared(options()).create(&path).map(drop);
+    for_its_table(created.unwrap_err().to_string());
+    shared(H5File::options()).create(&path).unwrap();
+    refused().into_iter().for_each(for_its_table);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

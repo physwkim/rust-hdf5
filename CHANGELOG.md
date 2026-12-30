@@ -18,14 +18,59 @@
   unreadable, or, where one of the two was stored without its filters, with
   wrong values and no error: the new bytes went over the old ones before the
   index had their length. They go to other space first now, of images too.
+- What a `crash_safe` session changed in a dataset or group was lost, and its
+  close reported nothing, where the object's header lies across a page
+  boundary: the header moved, and links and references still led to the old
+  one. It keeps its place now. A close in such a file could also be refused
+  with "this session freed overlapping blocks".
+- A process killed while a `crash_safe` session rewrote a compressed chunk
+  could leave the dataset unreadable, with a wrong checksum: one of fixed shape
+  from about 290 chunks on, and one of fewer chunks or with several unlimited
+  dimensions where a session without the option had put the chunk's record and
+  the checksum over it on two pages.
+- A process killed while a `crash_safe` session changed a dataset with one
+  unlimited dimension could leave it unreadable where a session without the
+  option, or another library, had put the header or the index block of its chunk
+  index, or a data block naming any of chunks 4 to 243, across a page boundary.
+  The first change writes such an index anew, once, 8 to 20 bytes a chunk.
+- The same kill could leave a dataset of fixed shape, or with several unlimited
+  dimensions, unreadable where the header of its chunk index lies across a page
+  boundary. That header takes a new place now.
+- The same kill could leave chunks that read as other values without an error
+  where the root of a version 1 B-tree lies across a page boundary: that node
+  has no checksum. It takes a new place now.
+- A process killed while a `crash_safe` SWMR writer appended to a dataset could
+  leave it unreadable where a session without the option, or another library, had
+  put its header across a page boundary.
+- A process killed while a SWMR writer wrote the only chunk of a dataset, with
+  `crash_safe` or without, could leave it unreadable, with "addr overflow": the
+  file named the chunk before its end of file covered it. To rescue such a file,
+  copy it and run `h5clear -s --increment=0 FILE` as one command; `h5clear -s`
+  alone cuts the file at the old end and destroys the chunk for good.
+- With the `threadsafe` feature, reading strings while another thread wrote
+  some could fail with "actual len exceeds EOA".
 
 ### Changed
 
 - A string rewritten in a call of its own takes 35 % fewer to 16 % more
   instructions than with 0.8.8, one of 5 KB among a hundred 24 to 50 % more.
+- `crash_safe` and `sync_ordered` refuse a file that holds a shared-message
+  table, and to create one: a kill while the table changed could take every
+  object from the file. h5py makes one only where asked to.
+- `crash_safe` and `sync_ordered` refuse a file that holds an old-style group,
+  one kept in a symbol table, and leave it as it was: a kill while such a group
+  changed could lose its names, or leave a file libhdf5 reads without end. h5py
+  files made with `fs_strategy` and without `libver` hold them, as does one made
+  with `libver='latest'` that h5py on HDF5 2.0.0 or 2.2.0 added a group to in
+  plain `r+`. They opened with the option until now; open them without it.
 
 ### Known limits
 
+- A kill can still leave one object unreadable, with a wrong checksum, after a
+  `crash_safe` session changed it: where a page ends in the first 31 bytes of
+  its header, 55 at most. Only a session without the option, or another
+  library, puts a header there. 0.8.8 lost the change without a kill. Under a
+  SWMR writer the chunk index of such a dataset can be torn as well.
 - Strings rewritten at widely different lengths still grow the file, more
   slowly: 20 compressed ones of 100 bytes to 19 KB leave 827 KiB after 320
   sessions, 6,252 with 0.8.8 and 1,723 with libhdf5 1.14.6. A few such
