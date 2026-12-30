@@ -452,3 +452,12 @@ fn an_extensible_array_across_a_page_survives_a_kill_anywhere() {
         fill_one_swmr(path, 300 + n)
     });
 }
+
+/// A version 1 node has no checksum, so one cut in its write is read.
+#[test]
+fn a_tree_root_across_a_page_survives_a_kill_anywhere() {
+    let root = (&b"TREE\x01"[..], 351);
+    index_across("tree-root", LibverBound::V18, root, 20, |path, n| {
+        fill_one(path, 20 + n)
+    });
+}

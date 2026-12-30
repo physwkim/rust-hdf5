@@ -26824,8 +26824,10 @@ impl Hdf5Writer {
     /// Write the version-1 B-tree of `ds`, if it has one. Its nodes filled anew,
     /// one can lose chunks to its neighbour, so all but the root go to fresh
     /// blocks, and the root, which the dataset's header names, is written over
-    /// last, after `between`. Where the file refuses those blocks, each chunk
-    /// stays in the leaf it is in, and the nodes are written over.
+    /// last, after `between`; a crash-safe session gives the root a fresh block
+    /// too where a write over it could be torn. Where the file refuses those
+    /// blocks, each chunk stays in the leaf it is in, and the nodes are written
+    /// over.
     fn lay_tree_v1(
         &self,
         ds: &DatasetCell,
@@ -26839,7 +26841,8 @@ impl Hdf5Writer {
         };
         let mut tree = bt1.build_tree(element_size, sizeof_addr);
         let node_size = tree.node_size() as u64;
-        let had_root = bt1.node_addrs.last().copied();
+        let had_root =
+            (bt1.node_addrs.last().copied()).filter(|&root| self.may_write_over(root, node_size));
         if tree.node_count() == 0 {
             if let Some(root) = had_root {
                 // The header in the file names the root until it is rewritten.
