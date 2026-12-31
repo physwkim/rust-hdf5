@@ -1994,8 +1994,9 @@ mod tests {
     ];
 
     /// For every pair of syncs, without and with ordered writes: a file, the
-    /// sync that begins first, the one that begins while it runs, and a name.
-    fn for_two_syncs(name: &str, f: impl Fn(&Arc<FileHandle>, SyncOf, SyncOf, &str)) {
+    /// sync that begins first, the one that begins while it runs, whether they
+    /// can run at once, and a name.
+    fn for_two_syncs(name: &str, f: impl Fn(&Arc<FileHandle>, SyncOf, SyncOf, bool, &str)) {
         let dir = TmpDir::new(name);
         for ordered in [false, true] {
             let syncs = &SYNCS_OF[..if ordered { 4 } else { 3 }];
@@ -2008,7 +2009,9 @@ mod tests {
                         h.write_at(16384, &[2; 64]).unwrap();
                     }
                     let when = format!("{second} during {first}, ordered {ordered}");
-                    f(&Arc::new(h), *a, *b, &when);
+                    let one_byte = (*first == "sync_len") != (*second == "sync_len");
+                    let apart = SYNCS_A_BYTE && !ordered && one_byte;
+                    f(&Arc::new(h), *a, *b, apart, &when);
                 }
             }
         }
@@ -2016,30 +2019,34 @@ mod tests {
 
     const A_WHILE: Duration = Duration::from_millis(100);
 
-    /// The kernel tells one of two syncs that run at once.
+    /// The kernel tells one of two syncs that run at once. A synced byte and
+    /// a sync of the file are each told: one may succeed before the other fails.
     #[test]
     fn a_sync_begun_during_one_that_fails_fails() {
-        for_two_syncs("two-syncs", |h, first, second, when| {
+        for_two_syncs("two-syncs", |h, first, second, apart, when| {
             let (told, tells) = mpsc::channel();
-            let other = Arc::clone(h);
+            let ended_during = Rc::new(Cell::new(false));
+            let (other, sees) = (Arc::clone(h), Rc::clone(&ended_during));
             during_next_sync(move || {
                 let (ended, ends) = mpsc::channel();
                 std::thread::spawn(move || {
-                    told.send(second(&other)).unwrap();
+                    let synced = second(&other);
                     let _ = ended.send(());
+                    told.send(synced).unwrap();
                 });
-                let _ = ends.recv_timeout(A_WHILE);
+                sees.set(ends.recv_timeout(A_WHILE).is_ok());
             });
             fail_sync_after(0);
             first(h).expect_err(when);
-            tells.recv().unwrap().expect_err(when);
+            let synced = tells.recv().unwrap();
+            assert!(synced.is_err() || apart && ended_during.get(), "{when}");
             h.sync_data().expect_err(when);
         });
     }
 
     #[test]
     fn a_sync_does_not_succeed_after_one_begun_during_it_failed() {
-        for_two_syncs("two-syncs-2", |h, first, second, when| {
+        for_two_syncs("two-syncs-2", |h, first, second, _, when| {
             let (told, tells) = mpsc::channel();
             let (ended, ends) = mpsc::channel();
             let ended_during = Rc::new(Cell::new(false));
@@ -2061,7 +2068,7 @@ mod tests {
         });
     }
 
-    /// Not even with a synced byte waiting for its turn.
+    /// Nor does one that has the disk keep the file longer first.
     #[test]
     fn a_write_out_of_order_waits_for_no_sync() {
         let dir = TmpDir::new("write-during-sync");
@@ -2070,22 +2077,22 @@ mod tests {
             h.write_at(0, &[1; 16384]).unwrap();
             let (started, starts) = mpsc::channel();
             let (wrote, writes) = mpsc::channel();
-            let (syncing, waiting) = (Arc::clone(&h), Arc::clone(&h));
+            let syncing = Arc::clone(&h);
             let syncing = std::thread::spawn(move || {
                 during_next_sync(move || {
                     started.send(()).unwrap();
-                    writes.recv_timeout(Duration::from_secs(20)).unwrap();
+                    writes.recv_timeout(Duration::from_secs(5)).unwrap();
                 });
                 sync(&syncing).unwrap();
             });
             starts.recv().unwrap();
-            let waiting = std::thread::spawn(move || waiting.sync_len(16384).unwrap());
-            std::thread::sleep(A_WHILE);
+            if SYNCS_A_BYTE {
+                h.sync_len(32768).unwrap();
+            }
             h.write_at(4096, &[3; 4096]).unwrap();
             h.flush().unwrap();
-            wrote.send(()).unwrap();
+            let _ = wrote.send(());
             syncing.join().expect(name);
-            waiting.join().expect(name);
         }
     }
 

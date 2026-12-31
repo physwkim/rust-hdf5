@@ -165,10 +165,9 @@ pub struct FileHandle {
     /// empties `pending`, and never set again: so that stays empty from then
     /// on, and every write is in the file before the next is issued.
     accumulate: bool,
-    /// Locked by every sync for as long as it runs: the kernel tells of an
-    /// error once, so the next one has to see how this one ended. Nothing but
-    /// `failure` is waited for while it is held, and that only where no write
-    /// takes it.
+    /// Locked by every sync of `file` for as long as it runs: the kernel
+    /// tells an open file of an error once, so the next one has to see how
+    /// this one ended. Nothing is waited for while it is held.
     order: Mutex<Order>,
     /// Set by [`order_writes`](Self::order_writes): every write and change of
     /// length takes `order` too, with `failure` and `pending` held.
@@ -187,6 +186,9 @@ pub struct FileHandle {
     /// Why an `fsync` failed. The kernel tells it once and may have dropped
     /// the pages, so no later `fsync` can vouch for them.
     unsynced: OnceLock<std::io::Error>,
+    /// `file` opened once more for the byte of [`sync_len`](Self::sync_len),
+    /// so that a sync running beside it cannot be told its error instead.
+    lengthens: OnceLock<Option<File>>,
     /// The file refused [`sync_len`](Self::sync_len) its byte once.
     syncs_whole: AtomicBool,
     /// Byte offset of the HDF5 address space within the file: 0 unless the
@@ -1049,6 +1051,7 @@ impl FileHandle {
             lock_policy,
             lock_held,
             unsynced: OnceLock::new(),
+            lengthens: OnceLock::new(),
             syncs_whole: AtomicBool::new(false),
             base: 0,
             alloc: Allocation::Unbound,
@@ -1283,9 +1286,7 @@ impl FileHandle {
     }
 
     fn sync_ordered(&self, order: &mut Order) -> std::io::Result<()> {
-        if let Some(e) = self.unsynced() {
-            return Err(e);
-        }
+        self.sound()?;
         if order.unsynced {
             self.sync_whole(order, File::sync_data)?;
         }
@@ -1293,17 +1294,17 @@ impl FileHandle {
     }
 
     /// Every sync of the file, whole or in part. One that fails may have
-    /// dropped what it was to write, so no later one can succeed. `_order` is
-    /// this handle's, locked.
-    fn fsync<T>(
-        &self,
-        _order: &mut Order,
-        sync: impl FnOnce(&File) -> std::io::Result<T>,
-    ) -> std::io::Result<T> {
-        if let Some(e) = self.unsynced() {
-            return Err(e);
-        }
-        sync(&self.file).map_err(|e| self.lost(e))
+    /// dropped what it was to write, so none that ends later succeeds. No two
+    /// at once may be of the same open file.
+    fn fsync<T>(&self, sync: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+        self.sound()?;
+        let done = sync().map_err(|e| self.lost(e))?;
+        self.sound()?;
+        Ok(done)
+    }
+
+    fn sound(&self) -> std::io::Result<()> {
+        self.unsynced().map_or(Ok(()), Err)
     }
 
     fn sync_whole(
@@ -1313,7 +1314,7 @@ impl FileHandle {
     ) -> std::io::Result<()> {
         #[cfg(all(test, unix, feature = "deflate"))]
         let sync = |file: &File| super::full_disk::admit_sync().and_then(|()| sync(file));
-        self.fsync(order, sync)?;
+        self.fsync(|| sync(&self.file))?;
         #[cfg(test)]
         journal::record(|| journal::Op::Sync);
         order.synced = order.high;
@@ -2139,9 +2140,7 @@ impl FileHandle {
     }
 
     fn sync(&self, sync: fn(&File) -> std::io::Result<()>) -> std::io::Result<()> {
-        if let Some(e) = self.unsynced() {
-            return Err(e);
-        }
+        self.sound()?;
         self.flush()?;
         #[cfg(test)]
         SYNCS.with(|n| n.set(n.get() + 1));
@@ -2160,19 +2159,22 @@ impl FileHandle {
         self.extend_to(eof)?;
         if !self.syncs_whole.load(Ordering::Relaxed) {
             // None but this byte makes the file longer now: an error after it
-            // did is the sync's. Where writes do not take `order`, they are
-            // held off only once it is locked: none waits for another sync.
-            let admitted = self.ordered.then(|| self.failure.admit()).transpose()?;
-            let mut order = self.lock_order();
-            let held = (!self.ordered)
-                .then(|| self.failure.hold_writes())
-                .transpose()?;
+            // did is the sync's.
+            let (_admitted, _order, _held);
+            if self.ordered {
+                _admitted = self.failure.admit()?;
+                _order = self.lock_order();
+            } else {
+                _held = self.failure.hold_writes()?;
+            }
             let len = self.file.metadata()?.len();
-            let kept = self.fsync(&mut order, |file| match append_synced(file) {
-                Err(e) if file.metadata()?.len() > len => Err(e),
-                appended => Ok(appended.is_ok()),
-            })?;
-            drop((held, order, admitted));
+            let kept = match self.lengthens.get_or_init(|| open_again(&self.file)) {
+                None => false,
+                Some(file) => self.fsync(|| match append_synced(file) {
+                    Err(e) if file.metadata()?.len() > len => Err(e),
+                    appended => Ok(appended.is_ok()),
+                })?,
+            };
             if kept {
                 return Ok(());
             }
@@ -2323,6 +2325,20 @@ fn pwrite_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
         }
     }
     put_all(file, offset, data)
+}
+
+/// The same file, with a report of its own on what the disk refuses.
+#[cfg(target_os = "linux")]
+fn open_again(file: &File) -> Option<File> {
+    use std::os::fd::AsRawFd;
+    let path = format!("/proc/thread-self/fd/{}", file.as_raw_fd());
+    File::options().write(true).open(path).ok()
+}
+
+/// No byte is synced alone here.
+#[cfg(not(target_os = "linux"))]
+fn open_again(file: &File) -> Option<File> {
+    file.try_clone().ok()
 }
 
 /// Write a byte after the last one of `file`, and sync no more than that.
