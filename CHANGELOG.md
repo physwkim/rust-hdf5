@@ -14,10 +14,10 @@
 - With two threads flushing one file at once and the disk failing, one flush
   could report success though what it was to put on disk was lost: the system
   tells of the error once, and the other thread had it. Syncs of a file now
-  take turns, and once one has failed every later one fails too. On Linux a
-  write waits for a running sync only with `sync_ordered`, as before; without
-  `/proc`, or on other systems, so does one that makes a `crash_safe` or
-  reopened file longer.
+  take turns, those that wait share the next one, and once one has failed
+  every later one fails too. On Linux a write waits for a running sync only
+  with `sync_ordered`, as before; without `/proc`, or on other systems, so
+  does one that makes a `crash_safe` or reopened file longer.
 
 ## 0.8.9
 

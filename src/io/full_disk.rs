@@ -154,12 +154,12 @@ pub(super) fn admit_read() -> std::io::Result<()> {
 
 /// This thread's `fsync` after the next `syncs` fails, and those after it
 /// do not, as the kernel tells of dropped pages once.
-fn fail_sync_after(syncs: usize) {
+pub(super) fn fail_sync_after(syncs: usize) {
     SYNCS.set(Some(syncs));
 }
 
 /// This thread's next sync runs `f` before it ends.
-fn during_next_sync(f: impl FnOnce() + 'static) {
+pub(super) fn during_next_sync(f: impl FnOnce() + 'static) {
     DURING_SYNC.set(Some(Box::new(f)));
 }
 
@@ -407,6 +407,7 @@ mod tests {
     use crate::swmr::SwmrFileWriter;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
@@ -2093,6 +2094,105 @@ mod tests {
             h.flush().unwrap();
             let _ = wrote.send(());
             syncing.join().expect(name);
+        }
+    }
+
+    /// How many syncs reach the disk when `asked` are asked for, all while
+    /// `first` runs, after a write each if that is said. The first of `asked`
+    /// to run fails if `fails`; how each ended is returned.
+    fn syncs_for(
+        ordered: bool,
+        first: SyncOf,
+        asked: &[SyncOf],
+        writes_too: bool,
+        fails: bool,
+    ) -> (usize, Vec<bool>) {
+        let dir = TmpDir::new("shared-sync");
+        let mut h = FileHandle::create(&dir.file()).unwrap();
+        h.write_at(0, &[1; 16384]).unwrap();
+        if ordered {
+            h.order_writes().unwrap();
+            h.write_at(16384, &[2; 64]).unwrap();
+        }
+        let h = Arc::new(h);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let (tell, told) = mpsc::channel();
+        let (other, asked, count) = (Arc::clone(&h), asked.to_vec(), Arc::clone(&ran));
+        let threads = asked.len();
+        during_next_sync(move || {
+            for f in asked {
+                let (h, tell, count) = (Arc::clone(&other), tell.clone(), Arc::clone(&count));
+                std::thread::spawn(move || {
+                    if fails {
+                        fail_sync_after(0);
+                    }
+                    during_next_sync(move || {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    });
+                    // Ordered, this waits for the sync under way.
+                    let wrote = !writes_too || h.write_at(20480, &[3; 64]).is_ok();
+                    tell.send(wrote && f(&h).is_ok()).unwrap();
+                });
+            }
+            std::thread::sleep(A_WHILE);
+        });
+        first(&h).unwrap();
+        let ended = (0..threads)
+            .map(|_| told.recv_timeout(Duration::from_secs(60)).unwrap())
+            .collect();
+        let ran = ran.load(Ordering::SeqCst);
+        (ran, ended)
+    }
+
+    #[test]
+    fn syncs_that_wait_share_the_next_one() {
+        let (data, all): (SyncOf, SyncOf) = (FileHandle::sync_data, FileHandle::sync_all);
+        for ordered in [false, true] {
+            // What runs began before they asked: one more does for them all.
+            assert_eq!(
+                syncs_for(ordered, all, &[data; 6], false, false),
+                (1, vec![true; 6])
+            );
+            assert_eq!(
+                syncs_for(ordered, all, &[all; 6], false, false),
+                (1, vec![true; 6])
+            );
+            // One that fails fails them all, and none runs after it.
+            assert_eq!(
+                syncs_for(ordered, all, &[data; 6], false, true),
+                (1, vec![false; 6])
+            );
+        }
+        assert_eq!(
+            syncs_for(false, data, &[data; 6], true, false),
+            (1, vec![true; 6])
+        );
+    }
+
+    /// Whose write came after the sync it waited for had begun is not on disk
+    /// by that one.
+    #[test]
+    fn a_sync_takes_no_earlier_one_for_its_own() {
+        let dir = TmpDir::new("own-sync");
+        for ordered in [false, true] {
+            let mut h = FileHandle::create(&dir.file()).unwrap();
+            h.write_at(0, &[1; 16384]).unwrap();
+            if ordered {
+                h.order_writes().unwrap();
+            }
+            let count = |sync: SyncOf| {
+                let ran = Rc::new(Cell::new(false));
+                let sees = Rc::clone(&ran);
+                during_next_sync(move || sees.set(true));
+                sync(&h).unwrap();
+                DURING_SYNC.take();
+                ran.get()
+            };
+            for sync in [FileHandle::sync_data, FileHandle::sync_all] {
+                h.write_at(16384, &[2; 64]).unwrap();
+                assert!(count(sync), "ordered {ordered}");
+                assert!(count(sync), "ordered {ordered}");
+            }
         }
     }
 

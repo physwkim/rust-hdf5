@@ -2,7 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::mem::MaybeUninit;
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
@@ -169,6 +169,8 @@ pub struct FileHandle {
     /// tells an open file of an error once, so the next one has to see how
     /// this one ended. Nothing is waited for while it is held.
     order: Mutex<Order>,
+    /// How many syncs of `file` have begun, counted with `order` locked.
+    begun: AtomicU64,
     /// Set by [`order_writes`](Self::order_writes): every write and change of
     /// length takes `order` too, with `failure` and `pending` held.
     ordered: bool,
@@ -1045,6 +1047,7 @@ impl FileHandle {
             pending: Arc::new(Pending::new()),
             accumulate: true,
             order: Mutex::default(),
+            begun: AtomicU64::new(0),
             ordered: false,
             writable,
             failure: Arc::default(),
@@ -1288,7 +1291,7 @@ impl FileHandle {
     fn sync_ordered(&self, order: &mut Order) -> std::io::Result<()> {
         self.sound()?;
         if order.unsynced {
-            self.sync_whole(order, File::sync_data)?;
+            self.sync_whole(order, Reach::Data, File::sync_data)?;
         }
         Ok(())
     }
@@ -1310,8 +1313,13 @@ impl FileHandle {
     fn sync_whole(
         &self,
         order: &mut Order,
+        reach: Reach,
         sync: fn(&File) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
+        let nth = self.begun.fetch_add(1, Ordering::Relaxed) + 1;
+        // Of a write to the file and this count, as in `sync`, one side sees
+        // the other's.
+        fence(Ordering::SeqCst);
         #[cfg(all(test, unix, feature = "deflate"))]
         let sync = |file: &File| super::full_disk::admit_sync().and_then(|()| sync(file));
         self.fsync(|| sync(&self.file))?;
@@ -1319,6 +1327,10 @@ impl FileHandle {
         journal::record(|| journal::Op::Sync);
         order.synced = order.high;
         order.unsynced = false;
+        order.data = nth;
+        if reach == Reach::All {
+            order.all = nth;
+        }
         Ok(())
     }
 
@@ -2126,12 +2138,12 @@ impl FileHandle {
 
     /// Flush file data (not necessarily metadata) to disk.
     pub fn sync_data(&self) -> std::io::Result<()> {
-        self.sync(File::sync_data)
+        self.sync(Reach::Data, File::sync_data)
     }
 
     /// Flush both file data and metadata to disk.
     pub fn sync_all(&self) -> std::io::Result<()> {
-        self.sync(File::sync_all)
+        self.sync(Reach::All, File::sync_all)
     }
 
     /// Why no `fsync` can succeed any more.
@@ -2139,13 +2151,24 @@ impl FileHandle {
         self.unsynced.get().map(io_error_again)
     }
 
-    fn sync(&self, sync: fn(&File) -> std::io::Result<()>) -> std::io::Result<()> {
+    fn sync(&self, reach: Reach, sync: fn(&File) -> std::io::Result<()>) -> std::io::Result<()> {
         self.sound()?;
         self.flush()?;
         #[cfg(test)]
         SYNCS.with(|n| n.set(n.get() + 1));
+        fence(Ordering::SeqCst);
+        let begun = self.begun.load(Ordering::Relaxed);
         // After the flush, which may take this lock inside that of `pending`.
-        self.sync_whole(&mut self.lock_order(), sync)
+        let mut order = self.lock_order();
+        let done = match reach {
+            Reach::Data => order.data,
+            Reach::All => order.all,
+        };
+        if done > begun {
+            // That one began with all in the file this one is to sync.
+            return self.sound();
+        }
+        self.sync_whole(&mut order, reach, sync)
     }
 
     /// Make the file `eof` long at least, and have the disk keep it so,
@@ -2421,8 +2444,8 @@ pub(crate) mod journal {
     }
 }
 
-/// The writes made with this locked, in absolute offsets: none before
-/// [`FileHandle::order_writes`].
+/// The syncs, and the writes made with this locked, in absolute offsets: none
+/// of these before [`FileHandle::order_writes`].
 #[derive(Default)]
 struct Order {
     /// The end of the bytes written when the last sync ran.
@@ -2430,6 +2453,18 @@ struct Order {
     /// The end of the bytes written now.
     high: u64,
     unsynced: bool,
+    /// Which sync, by [`FileHandle::begun`], was the last to succeed.
+    data: u64,
+    /// The last to succeed of those that reach [`All`](Reach::All).
+    all: u64,
+}
+
+/// What a sync of the whole file puts on disk.
+#[derive(Clone, Copy, PartialEq)]
+enum Reach {
+    Data,
+    /// The file's own metadata too.
+    All,
 }
 
 /// The one way this handle changes a file's length.
@@ -2995,9 +3030,73 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
             file.sync_data()
         };
-        handle.sync(sync).unwrap();
+        handle.sync(Reach::Data, sync).unwrap();
         WRITER.lock().unwrap().take().unwrap().join().unwrap();
         assert_eq!(syncs(|| handle.write_at(8192, &[3; 64]).unwrap()), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// One asked for while another waits its turn or runs is done by that one
+    /// if it began later than the asking and reaches as far.
+    #[test]
+    #[cfg(all(unix, feature = "deflate"))]
+    fn a_sync_is_done_by_another_begun_since_that_reaches_as_far() {
+        use full_disk::{during_next_sync, fail_sync_after};
+        type Asked = (
+            std::sync::mpsc::Receiver<bool>,
+            std::thread::JoinHandle<bool>,
+        );
+        // Tells whether it ran one of its own, and whether it succeeded.
+        fn ask(h: &Arc<FileHandle>, reach: Reach) -> Asked {
+            let (h, (ran, runs)) = (Arc::clone(h), std::sync::mpsc::channel());
+            let asked = std::thread::spawn(move || {
+                during_next_sync(move || ran.send(true).unwrap());
+                match reach {
+                    Reach::Data => h.sync_data().is_ok(),
+                    Reach::All => h.sync_all().is_ok(),
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            (runs, asked)
+        }
+        let path = tmp("done_by_another");
+        for ordered in [false, true] {
+            for (runs, asks) in [
+                (Reach::Data, Reach::Data),
+                (Reach::Data, Reach::All),
+                (Reach::All, Reach::Data),
+                (Reach::All, Reach::All),
+            ] {
+                for (during, fails) in [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let mut h = FileHandle::create(&path).unwrap();
+                    h.write_at(0, &[1; 16384]).unwrap();
+                    if ordered {
+                        h.order_writes().unwrap();
+                    }
+                    let h = Arc::new(h);
+                    let mut order = h.lock_order();
+                    let (tell, told) = std::sync::mpsc::channel();
+                    if during {
+                        let h = Arc::clone(&h);
+                        during_next_sync(move || tell.send(ask(&h, asks)).unwrap());
+                    } else {
+                        tell.send(ask(&h, asks)).unwrap();
+                    }
+                    if fails {
+                        fail_sync_after(0);
+                    }
+                    let synced = h.sync_whole(&mut order, runs, File::sync_data);
+                    drop(order);
+                    assert_eq!(synced.is_err(), fails);
+                    let (own, asked) = told.recv().unwrap();
+                    let when = format!("ordered {ordered}, during {during}, fails {fails}");
+                    assert_eq!(asked.join().unwrap(), !fails, "{when}");
+                    let needs_own = during || (runs, asks) == (Reach::Data, Reach::All);
+                    assert_eq!(own.recv().is_ok(), needs_own && !fails, "{when}");
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
