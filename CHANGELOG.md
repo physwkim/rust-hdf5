@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- With `sync_ordered`, a sync the writer made for another reason, as in a
+  close or a flush, did not count for the order of what followed. A block new
+  since the last ordered sync could then be rewritten while a write made
+  before the rewrite was not yet on disk, so that a power cut could have kept
+  the rewrite without that write. No file damaged by it was seen. A rewrite of
+  an older block after such a sync synced the file once more with nothing left
+  to sync.
+
 ## 0.8.9
 
 ### Fixed

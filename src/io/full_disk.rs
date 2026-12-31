@@ -390,7 +390,6 @@ mod tests {
     use crate::format::reference::ReferenceTarget;
     use crate::format::selection::Selection;
     use crate::format::LibverBound;
-    #[cfg(not(feature = "threadsafe"))]
     use crate::io::file_handle::FileHandle;
     use crate::io::reader::{read_heap_collection_from, FileAttr, Hdf5Reader};
     use crate::io::swmr::SwmrWriter;
@@ -1953,6 +1952,25 @@ mod tests {
             }
         }
         assert!(refused > 0);
+    }
+
+    /// What it was to put on disk may be lost: no write goes over what an
+    /// earlier sync did.
+    #[test]
+    fn after_a_failed_sync_no_synced_byte_is_rewritten() {
+        let dir = TmpDir::new("fsync-order");
+        let mut h = FileHandle::create(&dir.file()).unwrap();
+        h.write_at(0, &[1; 16384]).unwrap();
+        h.order_writes().unwrap();
+        h.write_at(16384, &[2; 64]).unwrap();
+        fail_sync_after(0);
+        h.sync_data().unwrap_err();
+        unlimited();
+        for _ in 0..2 {
+            h.write_at(8192, &[3; 64]).unwrap_err();
+            h.sync_all().unwrap_err();
+        }
+        assert!(std::fs::read(dir.file()).unwrap()[..16384] == [1; 16384]);
     }
 
     /// The kernel tells of a failed `fsync` once. The writer tells of it at

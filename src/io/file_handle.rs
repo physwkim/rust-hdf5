@@ -1254,13 +1254,13 @@ impl FileHandle {
             return Ok(());
         }
         self.write_in_order()?;
-        self.fsync(File::sync_data)?;
-        let len = self.file.metadata()?.len();
-        self.order = Some(Mutex::new(Order {
-            synced: len,
-            high: len,
-            unsynced: false,
-        }));
+        let mut order = Order {
+            synced: 0,
+            high: self.file.metadata()?.len(),
+            unsynced: true,
+        };
+        self.sync_ordered(&mut order)?;
+        self.order = Some(Mutex::new(order));
         Ok(())
     }
 
@@ -1277,21 +1277,31 @@ impl FileHandle {
             return Err(e);
         }
         if order.unsynced {
-            self.fsync(File::sync_data)?;
-            order.synced = order.high;
-            order.unsynced = false;
+            self.fsync(Some(order), File::sync_data)?;
         }
         Ok(())
     }
 
     /// Every `fsync` of the file. One that fails may have dropped what it was
-    /// to write, so no later one can succeed.
-    fn fsync(&self, sync: fn(&File) -> std::io::Result<()>) -> std::io::Result<()> {
+    /// to write, so no later one can succeed. `order`, where the handle has
+    /// one, is locked: a write let in meanwhile would count as synced.
+    fn fsync(
+        &self,
+        order: Option<&mut Order>,
+        sync: fn(&File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if let Some(e) = self.unsynced() {
+            return Err(e);
+        }
         #[cfg(all(test, unix, feature = "deflate"))]
         let sync = |file: &File| super::full_disk::admit_sync().and_then(|()| sync(file));
         sync(&self.file).map_err(|e| self.lost(e))?;
         #[cfg(test)]
         journal::record(|| journal::Op::Sync);
+        if let Some(order) = order {
+            order.synced = order.high;
+            order.unsynced = false;
+        }
         Ok(())
     }
 
@@ -2119,7 +2129,9 @@ impl FileHandle {
         self.flush()?;
         #[cfg(test)]
         SYNCS.with(|n| n.set(n.get() + 1));
-        self.fsync(sync)
+        // After the flush, which takes this lock inside that of `pending`.
+        let mut order = (self.order.as_ref()).map(|o| o.lock().unwrap_or_else(|e| e.into_inner()));
+        self.fsync(order.as_deref_mut(), sync)
     }
 
     /// Make the file `eof` long at least, and have the disk keep it so,
@@ -2374,7 +2386,7 @@ pub(crate) mod journal {
 
 /// What [`FileHandle::order_writes`] keeps, in absolute offsets.
 struct Order {
-    /// The end of the bytes written when the last barrier ran.
+    /// The end of the bytes written when the last sync ran.
     synced: u64,
     /// The end of the bytes written now.
     high: u64,
@@ -2860,6 +2872,93 @@ mod tests {
         handle.write_at(0, &vec![2u8; ACCUM_PASSTHROUGH]).unwrap();
         handle.flush().unwrap();
         assert_eq!(handle.read_at(0, 64).unwrap(), vec![2u8; 64]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn syncs(work: impl FnOnce()) -> usize {
+        journal::start();
+        work();
+        let ops = journal::take();
+        ops.iter()
+            .filter(|o| matches!(o, journal::Op::Sync))
+            .count()
+    }
+
+    /// A write over bytes a sync has put on disk needs no other sync.
+    #[test]
+    fn a_rewrite_after_a_sync_makes_no_other_sync() {
+        let path = tmp("synced_rewrite");
+        let mut handle = FileHandle::create(&path).unwrap();
+        handle.write_at(0, &[1; 16384]).unwrap();
+        handle.order_writes().unwrap();
+        for sync in [FileHandle::sync_data, FileHandle::sync_all] {
+            for at in [0, 8192, 16384] {
+                let write = |h: &FileHandle| h.write_at(at, &[2; 64]).unwrap();
+                let work = |h: &FileHandle| {
+                    write(h);
+                    sync(h).unwrap();
+                    write(h);
+                };
+                handle.barrier().unwrap();
+                assert_eq!(syncs(|| work(&handle)), 1, "at {at}");
+                assert_eq!(
+                    syncs(|| write(&handle)),
+                    1,
+                    "at {at}, over an unsynced write"
+                );
+            }
+        }
+        drop(handle);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Once a sync of any kind has put a block on disk, the writes since then
+    /// go down before a rewrite of it, though no barrier has covered it.
+    #[test]
+    fn a_block_any_sync_put_on_disk_is_rewritten_after_the_writes_before() {
+        let path = tmp("synced_append");
+        let mut handle = FileHandle::create(&path).unwrap();
+        handle.write_at(0, &[1; 16384]).unwrap();
+        handle.order_writes().unwrap();
+        let mut end = 16384;
+        for sync in [FileHandle::sync_data, FileHandle::sync_all] {
+            handle.barrier().unwrap();
+            handle.write_at(end, &[2; 64]).unwrap();
+            sync(&handle).unwrap();
+            journal::start();
+            handle.write_at(end + 64, &[3; 64]).unwrap();
+            handle.write_at(end, &[4; 64]).unwrap();
+            let ops = journal::take();
+            use journal::Op::{Sync, Write};
+            assert!(
+                matches!(&ops[..], [Write(a, _), Sync, Write(b, _)] if (*a, *b) == (end + 64, end)),
+                "rewritten at {end} with the write after it unsynced"
+            );
+            end += 128;
+        }
+        drop(handle);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The sync may not have it: one over it has to sync first.
+    #[test]
+    fn a_write_made_during_a_sync_does_not_count_as_synced() {
+        static HANDLE: OnceLock<FileHandle> = OnceLock::new();
+        let path = tmp("write_in_sync");
+        let mut handle = FileHandle::create(&path).unwrap();
+        handle.write_at(0, &[1; 16384]).unwrap();
+        handle.order_writes().unwrap();
+        let handle = HANDLE.get_or_init(|| handle);
+        static WRITER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+        let sync = |file: &File| {
+            let write = || HANDLE.get().unwrap().write_at(8192, &[2; 64]).unwrap();
+            *WRITER.lock().unwrap() = Some(std::thread::spawn(write));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            file.sync_data()
+        };
+        handle.sync(sync).unwrap();
+        WRITER.lock().unwrap().take().unwrap().join().unwrap();
+        assert_eq!(syncs(|| handle.write_at(8192, &[3; 64]).unwrap()), 1);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
