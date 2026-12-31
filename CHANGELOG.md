@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- With `sync_ordered`, the first block rewritten after a sync the writer made
+  for another reason, as in a close or a flush, synced the file once more with
+  nothing left to sync.
+
 ## 0.8.9
 
 ### Fixed
