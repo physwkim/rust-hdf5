@@ -190,8 +190,9 @@ pub struct FileHandle {
     unsynced: OnceLock<std::io::Error>,
     /// `file` opened once more for the byte of [`sync_len`](Self::sync_len),
     /// so that a sync running beside it cannot be told its error instead.
-    lengthens: OnceLock<Option<File>>,
-    /// The file refused [`sync_len`](Self::sync_len) its byte once.
+    lengthens: OnceLock<File>,
+    /// No byte of [`sync_len`](Self::sync_len) is tried any more: the file
+    /// refused one, or can never be opened once more.
     syncs_whole: AtomicBool,
     /// Byte offset of the HDF5 address space within the file: 0 unless the
     /// file has a userblock. Every offset passed to this handle is relative to
@@ -2191,19 +2192,33 @@ impl FileHandle {
                 _held = self.failure.hold_writes()?;
             }
             let len = self.file.metadata()?.len();
-            let kept = match self.lengthens.get_or_init(|| open_again(&self.file)) {
-                None => false,
-                Some(file) => self.fsync(|| match append_synced(file) {
-                    Err(e) if file.metadata()?.len() > len => Err(e),
-                    appended => Ok(appended.is_ok()),
-                })?,
+            let for_good = match self.opened_again() {
+                Ok(file) => {
+                    let kept = self.fsync(|| match append_synced(file) {
+                        Err(e) if file.metadata()?.len() > len => Err(e),
+                        appended => Ok(appended.is_ok()),
+                    })?;
+                    if kept {
+                        return Ok(());
+                    }
+                    true
+                }
+                // There is no `/proc`. A descriptor may be free next time.
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
             };
-            if kept {
-                return Ok(());
-            }
-            self.syncs_whole.store(true, Ordering::Relaxed);
+            self.syncs_whole.store(for_good, Ordering::Relaxed);
         }
         self.sync_data()
+    }
+
+    fn opened_again(&self) -> std::io::Result<&File> {
+        if let Some(file) = self.lengthens.get() {
+            return Ok(file);
+        }
+        #[cfg(all(test, unix, feature = "deflate"))]
+        full_disk::admit_opening()?;
+        let file = open_again(&self.file)?;
+        Ok(self.lengthens.get_or_init(|| file))
     }
 
     /// A sync failed with `e`.
@@ -2352,16 +2367,16 @@ fn pwrite_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
 
 /// The same file, with a report of its own on what the disk refuses.
 #[cfg(target_os = "linux")]
-fn open_again(file: &File) -> Option<File> {
+fn open_again(file: &File) -> std::io::Result<File> {
     use std::os::fd::AsRawFd;
     let path = format!("/proc/thread-self/fd/{}", file.as_raw_fd());
-    File::options().write(true).open(path).ok()
+    File::options().write(true).open(path)
 }
 
 /// No byte is synced alone here.
 #[cfg(not(target_os = "linux"))]
-fn open_again(file: &File) -> Option<File> {
-    file.try_clone().ok()
+fn open_again(file: &File) -> std::io::Result<File> {
+    file.try_clone()
 }
 
 /// Write a byte after the last one of `file`, and sync no more than that.

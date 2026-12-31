@@ -71,6 +71,9 @@ thread_local! {
     /// What a synced byte is refused with after so many more, and whether the
     /// disk is full from then on.
     static NO_SYNCED_BYTE: Cell<Option<(usize, ErrorKind, bool)>> = const { Cell::new(None) };
+    /// The error that refuses a file its second opening, and how many were tried.
+    static NO_OPENING: Cell<Option<i32>> = const { Cell::new(None) };
+    static OPENINGS: Cell<usize> = const { Cell::new(0) };
     static BAD: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     static SOUND: Cell<Option<usize>> = const { Cell::new(None) };
 }
@@ -182,6 +185,14 @@ fn admit_sync_of(what: Did) -> std::io::Result<()> {
     }
 }
 
+pub(super) fn admit_opening() -> std::io::Result<()> {
+    OPENINGS.set(OPENINGS.get() + 1);
+    match NO_OPENING.get() {
+        Some(errno) => Err(Error::from_raw_os_error(errno)),
+        None => Ok(()),
+    }
+}
+
 /// Elsewhere the file is synced as a whole to have it keep its length.
 const SYNCS_A_BYTE: bool = cfg!(target_os = "linux");
 
@@ -216,6 +227,7 @@ pub(crate) fn unlimited() {
     READS.set(None);
     SYNCS.set(None);
     NO_SYNCED_BYTE.set(None);
+    NO_OPENING.set(None);
     BAD.set((0, 0));
     SOUND.set(None);
     DIRECT.set(false);
