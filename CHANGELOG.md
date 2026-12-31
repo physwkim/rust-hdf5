@@ -11,6 +11,11 @@
   the rewrite without that write. No file damaged by it was seen. A rewrite of
   an older block after such a sync synced the file once more with nothing left
   to sync.
+- With two threads flushing one file at once and the disk failing, one flush
+  could report success though what it was to put on disk was lost: the system
+  tells of the error once, and the other thread had it. Syncs of a file now
+  take turns, and once one has failed every later one fails too. A write waits
+  for a running sync only with `sync_ordered`, as before.
 
 ## 0.8.9
 

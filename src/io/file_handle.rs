@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use crate::format::alloc::append;
 use crate::format::defined::Byte;
@@ -165,8 +165,14 @@ pub struct FileHandle {
     /// empties `pending`, and never set again: so that stays empty from then
     /// on, and every write is in the file before the next is issued.
     accumulate: bool,
-    /// Set by [`order_writes`](Self::order_writes).
-    order: Option<Mutex<Order>>,
+    /// Locked by every sync for as long as it runs: the kernel tells of an
+    /// error once, so the next one has to see how this one ended. Nothing but
+    /// `failure` is waited for while it is held, and that only where no write
+    /// takes it.
+    order: Mutex<Order>,
+    /// Set by [`order_writes`](Self::order_writes): every write and change of
+    /// length takes `order` too, with `failure` and `pending` held.
+    ordered: bool,
     /// False for files opened read-only; [`write_at`](Self::write_at) then
     /// errors instead of attempting a write.
     writable: bool,
@@ -1036,7 +1042,8 @@ impl FileHandle {
             source: ReadSource::Pread,
             pending: Arc::new(Pending::new()),
             accumulate: true,
-            order: None,
+            order: Mutex::default(),
+            ordered: false,
             writable,
             failure: Arc::default(),
             lock_policy,
@@ -1250,26 +1257,29 @@ impl FileHandle {
     /// From here on, a write over bytes a sync has covered is issued only
     /// once everything written before it is on disk.
     pub(crate) fn order_writes(&mut self) -> std::io::Result<()> {
-        if self.order.is_some() {
+        if self.ordered {
             return Ok(());
         }
         self.write_in_order()?;
-        let mut order = Order {
-            synced: 0,
-            high: self.file.metadata()?.len(),
-            unsynced: true,
-        };
+        let mut order = self.lock_order();
+        order.high = self.file.metadata()?.len();
+        order.unsynced = true;
         self.sync_ordered(&mut order)?;
-        self.order = Some(Mutex::new(order));
+        drop(order);
+        self.ordered = true;
         Ok(())
     }
 
     /// Put what [`order_writes`](Self::order_writes) holds unsynced on disk.
     pub(crate) fn barrier(&self) -> std::io::Result<()> {
-        match &self.order {
-            Some(order) => self.sync_ordered(&mut order.lock().unwrap_or_else(|e| e.into_inner())),
-            None => Ok(()),
+        if !self.ordered {
+            return Ok(());
         }
+        self.sync_ordered(&mut self.lock_order())
+    }
+
+    fn lock_order(&self) -> MutexGuard<'_, Order> {
+        self.order.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn sync_ordered(&self, order: &mut Order) -> std::io::Result<()> {
@@ -1277,40 +1287,46 @@ impl FileHandle {
             return Err(e);
         }
         if order.unsynced {
-            self.fsync(Some(order), File::sync_data)?;
+            self.sync_whole(order, File::sync_data)?;
         }
         Ok(())
     }
 
-    /// Every `fsync` of the file. One that fails may have dropped what it was
-    /// to write, so no later one can succeed. `order`, where the handle has
-    /// one, is locked: a write let in meanwhile would count as synced.
-    fn fsync(
+    /// Every sync of the file, whole or in part. One that fails may have
+    /// dropped what it was to write, so no later one can succeed. `_order` is
+    /// this handle's, locked.
+    fn fsync<T>(
         &self,
-        order: Option<&mut Order>,
-        sync: fn(&File) -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
+        _order: &mut Order,
+        sync: impl FnOnce(&File) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
         if let Some(e) = self.unsynced() {
             return Err(e);
         }
+        sync(&self.file).map_err(|e| self.lost(e))
+    }
+
+    fn sync_whole(
+        &self,
+        order: &mut Order,
+        sync: fn(&File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         #[cfg(all(test, unix, feature = "deflate"))]
         let sync = |file: &File| super::full_disk::admit_sync().and_then(|()| sync(file));
-        sync(&self.file).map_err(|e| self.lost(e))?;
+        self.fsync(order, sync)?;
         #[cfg(test)]
         journal::record(|| journal::Op::Sync);
-        if let Some(order) = order {
-            order.synced = order.high;
-            order.unsynced = false;
-        }
+        order.synced = order.high;
+        order.unsynced = false;
         Ok(())
     }
 
     /// Every write that does not go through the accumulator.
     fn put(&self, at: u64, data: &[u8]) -> std::io::Result<()> {
-        let Some(order) = &self.order else {
+        if !self.ordered {
             return pwrite_all(&self.file, at, data);
-        };
-        let mut order = order.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        let mut order = self.lock_order();
         // The superblock's page is always ordered: a new file has no synced
         // bytes yet for its first superblock to be told apart by.
         if at < order.synced.max(self.base + crate::io::allocator::PAGE) {
@@ -1323,10 +1339,10 @@ impl FileHandle {
 
     /// Every change of the file's length.
     fn resize(&self, len: u64) -> std::io::Result<()> {
-        let Some(order) = &self.order else {
+        if !self.ordered {
             return set_len(&self.file, len);
-        };
-        let mut order = order.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        let mut order = self.lock_order();
         // A shrink that reached the disk before the superblock naming the new
         // end would leave the file shorter than the old one says.
         if len < self.file.metadata()?.len() {
@@ -2129,9 +2145,8 @@ impl FileHandle {
         self.flush()?;
         #[cfg(test)]
         SYNCS.with(|n| n.set(n.get() + 1));
-        // After the flush, which takes this lock inside that of `pending`.
-        let mut order = (self.order.as_ref()).map(|o| o.lock().unwrap_or_else(|e| e.into_inner()));
-        self.fsync(order.as_deref_mut(), sync)
+        // After the flush, which may take this lock inside that of `pending`.
+        self.sync_whole(&mut self.lock_order(), sync)
     }
 
     /// Make the file `eof` long at least, and have the disk keep it so,
@@ -2144,18 +2159,24 @@ impl FileHandle {
     pub(crate) fn sync_len(&self, eof: u64) -> std::io::Result<()> {
         self.extend_to(eof)?;
         if !self.syncs_whole.load(Ordering::Relaxed) {
-            if let Some(e) = self.unsynced() {
-                return Err(e);
-            }
             // None but this byte makes the file longer now: an error after it
-            // did is the sync's, which the kernel tells once.
-            let _held = self.failure.hold_writes()?;
+            // did is the sync's. Where writes do not take `order`, they are
+            // held off only once it is locked: none waits for another sync.
+            let admitted = self.ordered.then(|| self.failure.admit()).transpose()?;
+            let mut order = self.lock_order();
+            let held = (!self.ordered)
+                .then(|| self.failure.hold_writes())
+                .transpose()?;
             let len = self.file.metadata()?.len();
-            match append_synced(&self.file) {
-                Ok(()) => return Ok(()),
-                Err(e) if self.file.metadata()?.len() > len => return Err(self.lost(e)),
-                Err(_) => self.syncs_whole.store(true, Ordering::Relaxed),
+            let kept = self.fsync(&mut order, |file| match append_synced(file) {
+                Err(e) if file.metadata()?.len() > len => Err(e),
+                appended => Ok(appended.is_ok()),
+            })?;
+            drop((held, order, admitted));
+            if kept {
+                return Ok(());
             }
+            self.syncs_whole.store(true, Ordering::Relaxed);
         }
         self.sync_data()
     }
@@ -2384,7 +2405,9 @@ pub(crate) mod journal {
     }
 }
 
-/// What [`FileHandle::order_writes`] keeps, in absolute offsets.
+/// The writes made with this locked, in absolute offsets: none before
+/// [`FileHandle::order_writes`].
+#[derive(Default)]
 struct Order {
     /// The end of the bytes written when the last sync ran.
     synced: u64,
