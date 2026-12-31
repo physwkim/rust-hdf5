@@ -67,9 +67,13 @@ thread_local! {
     static UNCACHED: Cell<bool> = const { Cell::new(false) };
     static READS: Cell<Option<usize>> = const { Cell::new(None) };
     static SYNCS: Cell<Option<usize>> = const { Cell::new(None) };
+    static DURING_SYNC: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     /// What a synced byte is refused with after so many more, and whether the
     /// disk is full from then on.
     static NO_SYNCED_BYTE: Cell<Option<(usize, ErrorKind, bool)>> = const { Cell::new(None) };
+    /// The error that refuses a file its second opening, and how many were tried.
+    static NO_OPENING: Cell<Option<i32>> = const { Cell::new(None) };
+    static OPENINGS: Cell<usize> = const { Cell::new(0) };
     static BAD: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     static SOUND: Cell<Option<usize>> = const { Cell::new(None) };
 }
@@ -153,8 +157,13 @@ pub(super) fn admit_read() -> std::io::Result<()> {
 
 /// This thread's `fsync` after the next `syncs` fails, and those after it
 /// do not, as the kernel tells of dropped pages once.
-fn fail_sync_after(syncs: usize) {
+pub(super) fn fail_sync_after(syncs: usize) {
     SYNCS.set(Some(syncs));
+}
+
+/// This thread's next sync runs `f` before it ends.
+pub(super) fn during_next_sync(f: impl FnOnce() + 'static) {
+    DURING_SYNC.set(Some(Box::new(f)));
 }
 
 pub(super) fn admit_sync() -> std::io::Result<()> {
@@ -162,6 +171,9 @@ pub(super) fn admit_sync() -> std::io::Result<()> {
 }
 
 fn admit_sync_of(what: Did) -> std::io::Result<()> {
+    if let Some(f) = DURING_SYNC.take() {
+        f();
+    }
     let left = SYNCS.get();
     SYNCS.set(left.and_then(|n| n.checked_sub(1)));
     match left {
@@ -170,6 +182,14 @@ fn admit_sync_of(what: Did) -> std::io::Result<()> {
             did(|| what);
             Ok(())
         }
+    }
+}
+
+pub(super) fn admit_opening() -> std::io::Result<()> {
+    OPENINGS.set(OPENINGS.get() + 1);
+    match NO_OPENING.get() {
+        Some(errno) => Err(Error::from_raw_os_error(errno)),
+        None => Ok(()),
     }
 }
 
@@ -207,6 +227,7 @@ pub(crate) fn unlimited() {
     READS.set(None);
     SYNCS.set(None);
     NO_SYNCED_BYTE.set(None);
+    NO_OPENING.set(None);
     BAD.set((0, 0));
     SOUND.set(None);
     DIRECT.set(false);
@@ -397,6 +418,10 @@ mod tests {
     use crate::io::IoResult;
     use crate::swmr::SwmrFileWriter;
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
 
     mod file_length;
     mod freed;
@@ -1971,6 +1996,244 @@ mod tests {
             h.sync_all().unwrap_err();
         }
         assert!(std::fs::read(dir.file()).unwrap()[..16384] == [1; 16384]);
+    }
+
+    type SyncOf = fn(&FileHandle) -> std::io::Result<()>;
+    const SYNCS_OF: [(&str, SyncOf); 4] = [
+        ("sync_data", FileHandle::sync_data),
+        ("sync_all", FileHandle::sync_all),
+        ("sync_len", |h| h.sync_len(h.file_size()?)),
+        ("barrier", |h| h.barrier()),
+    ];
+
+    /// For every pair of syncs, without and with ordered writes: a file, the
+    /// sync that begins first, the one that begins while it runs, whether they
+    /// can run at once, and a name.
+    fn for_two_syncs(name: &str, f: impl Fn(&Arc<FileHandle>, SyncOf, SyncOf, bool, &str)) {
+        let dir = TmpDir::new(name);
+        for ordered in [false, true] {
+            let syncs = &SYNCS_OF[..if ordered { 4 } else { 3 }];
+            for (first, a) in syncs {
+                for (second, b) in syncs {
+                    let mut h = FileHandle::create(&dir.file()).unwrap();
+                    h.write_at(0, &[1; 16384]).unwrap();
+                    if ordered {
+                        h.order_writes().unwrap();
+                        h.write_at(16384, &[2; 64]).unwrap();
+                    }
+                    let when = format!("{second} during {first}, ordered {ordered}");
+                    let one_byte = (*first == "sync_len") != (*second == "sync_len");
+                    let apart = SYNCS_A_BYTE && !ordered && one_byte;
+                    f(&Arc::new(h), *a, *b, apart, &when);
+                }
+            }
+        }
+    }
+
+    const A_WHILE: Duration = Duration::from_millis(100);
+
+    /// The kernel tells one of two syncs that run at once. A synced byte and
+    /// a sync of the file are each told: one may succeed before the other fails.
+    #[test]
+    fn a_sync_begun_during_one_that_fails_fails() {
+        for_two_syncs("two-syncs", |h, first, second, apart, when| {
+            let (told, tells) = mpsc::channel();
+            let ended_during = Rc::new(Cell::new(false));
+            let (other, sees) = (Arc::clone(h), Rc::clone(&ended_during));
+            during_next_sync(move || {
+                let (ended, ends) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let synced = second(&other);
+                    let _ = ended.send(());
+                    told.send(synced).unwrap();
+                });
+                sees.set(ends.recv_timeout(A_WHILE).is_ok());
+            });
+            fail_sync_after(0);
+            first(h).expect_err(when);
+            let synced = tells.recv().unwrap();
+            assert!(synced.is_err() || apart && ended_during.get(), "{when}");
+            h.sync_data().expect_err(when);
+        });
+    }
+
+    #[test]
+    fn a_sync_does_not_succeed_after_one_begun_during_it_failed() {
+        for_two_syncs("two-syncs-2", |h, first, second, _, when| {
+            let (told, tells) = mpsc::channel();
+            let (ended, ends) = mpsc::channel();
+            let ended_during = Rc::new(Cell::new(false));
+            let (other, sees) = (Arc::clone(h), Rc::clone(&ended_during));
+            during_next_sync(move || {
+                std::thread::spawn(move || {
+                    fail_sync_after(0);
+                    let failed = second(&other);
+                    let _ = ended.send(());
+                    told.send(failed).unwrap();
+                });
+                sees.set(ends.recv_timeout(A_WHILE).is_ok());
+            });
+            let synced = first(h);
+            // A barrier with nothing left to sync makes none that could fail.
+            let failed = tells.recv().unwrap().is_err();
+            assert!(!(failed && ended_during.get()) || synced.is_err(), "{when}");
+            assert_eq!(h.sync_data().is_err(), failed, "{when}");
+        });
+    }
+
+    /// Nor does one that has the disk keep the file longer first.
+    #[test]
+    fn a_write_out_of_order_waits_for_no_sync() {
+        let dir = TmpDir::new("write-during-sync");
+        for (name, sync) in &SYNCS_OF[..2] {
+            let h = Arc::new(FileHandle::create(&dir.file()).unwrap());
+            h.write_at(0, &[1; 16384]).unwrap();
+            let (started, starts) = mpsc::channel();
+            let (wrote, writes) = mpsc::channel();
+            let syncing = Arc::clone(&h);
+            let syncing = std::thread::spawn(move || {
+                during_next_sync(move || {
+                    started.send(()).unwrap();
+                    writes.recv_timeout(Duration::from_secs(5)).unwrap();
+                });
+                sync(&syncing).unwrap();
+            });
+            starts.recv().unwrap();
+            if SYNCS_A_BYTE {
+                h.sync_len(32768).unwrap();
+            }
+            h.write_at(4096, &[3; 4096]).unwrap();
+            h.flush().unwrap();
+            let _ = wrote.send(());
+            syncing.join().expect(name);
+        }
+    }
+
+    /// How many syncs reach the disk when `asked` are asked for, all while
+    /// `first` runs, after a write each if that is said. The first of `asked`
+    /// to run fails if `fails`; how each ended is returned.
+    fn syncs_for(
+        ordered: bool,
+        first: SyncOf,
+        asked: &[SyncOf],
+        writes_too: bool,
+        fails: bool,
+    ) -> (usize, Vec<bool>) {
+        let dir = TmpDir::new("shared-sync");
+        let mut h = FileHandle::create(&dir.file()).unwrap();
+        h.write_at(0, &[1; 16384]).unwrap();
+        if ordered {
+            h.order_writes().unwrap();
+            h.write_at(16384, &[2; 64]).unwrap();
+        }
+        let h = Arc::new(h);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let (tell, told) = mpsc::channel();
+        let (other, asked, count) = (Arc::clone(&h), asked.to_vec(), Arc::clone(&ran));
+        let threads = asked.len();
+        during_next_sync(move || {
+            for f in asked {
+                let (h, tell, count) = (Arc::clone(&other), tell.clone(), Arc::clone(&count));
+                std::thread::spawn(move || {
+                    if fails {
+                        fail_sync_after(0);
+                    }
+                    during_next_sync(move || {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    });
+                    // Ordered, this waits for the sync under way.
+                    let wrote = !writes_too || h.write_at(20480, &[3; 64]).is_ok();
+                    tell.send(wrote && f(&h).is_ok()).unwrap();
+                });
+            }
+            std::thread::sleep(A_WHILE);
+        });
+        first(&h).unwrap();
+        let ended = (0..threads)
+            .map(|_| told.recv_timeout(Duration::from_secs(60)).unwrap())
+            .collect();
+        let ran = ran.load(Ordering::SeqCst);
+        (ran, ended)
+    }
+
+    #[test]
+    fn syncs_that_wait_share_the_next_one() {
+        let (data, all): (SyncOf, SyncOf) = (FileHandle::sync_data, FileHandle::sync_all);
+        for ordered in [false, true] {
+            // What runs began before they asked: one more does for them all.
+            assert_eq!(
+                syncs_for(ordered, all, &[data; 6], false, false),
+                (1, vec![true; 6])
+            );
+            assert_eq!(
+                syncs_for(ordered, all, &[all; 6], false, false),
+                (1, vec![true; 6])
+            );
+            // One that fails fails them all, and none runs after it.
+            assert_eq!(
+                syncs_for(ordered, all, &[data; 6], false, true),
+                (1, vec![false; 6])
+            );
+        }
+        assert_eq!(
+            syncs_for(false, data, &[data; 6], true, false),
+            (1, vec![true; 6])
+        );
+    }
+
+    /// Whose write came after the sync it waited for had begun is not on disk
+    /// by that one.
+    #[test]
+    fn a_sync_takes_no_earlier_one_for_its_own() {
+        let dir = TmpDir::new("own-sync");
+        for ordered in [false, true] {
+            let mut h = FileHandle::create(&dir.file()).unwrap();
+            h.write_at(0, &[1; 16384]).unwrap();
+            if ordered {
+                h.order_writes().unwrap();
+            }
+            let count = |sync: SyncOf| {
+                let ran = Rc::new(Cell::new(false));
+                let sees = Rc::clone(&ran);
+                during_next_sync(move || sees.set(true));
+                sync(&h).unwrap();
+                DURING_SYNC.take();
+                ran.get()
+            };
+            for sync in [FileHandle::sync_data, FileHandle::sync_all] {
+                h.write_at(16384, &[2; 64]).unwrap();
+                assert!(count(sync), "ordered {ordered}");
+                assert!(count(sync), "ordered {ordered}");
+            }
+        }
+    }
+
+    #[test]
+    fn writes_and_syncs_of_every_kind_at_once_all_end() {
+        let dir = TmpDir::new("syncs-at-once");
+        for ordered in [false, true] {
+            let mut h = FileHandle::create(&dir.file()).unwrap();
+            h.write_at(0, &[1; 16384]).unwrap();
+            if ordered {
+                h.order_writes().unwrap();
+            }
+            let h = Arc::new(h);
+            let (ended, ends) = mpsc::channel();
+            let writes: [SyncOf; 2] = [
+                |h| h.write_at(4096, &[2; 4096]),
+                |h| h.write_at(h.file_size()?, &[3; 64]),
+            ];
+            for f in SYNCS_OF.iter().map(|(_, f)| *f).chain(writes) {
+                let (h, ended) = (Arc::clone(&h), ended.clone());
+                std::thread::spawn(move || {
+                    let done = (0..300).try_for_each(|_| f(&h));
+                    ended.send(done).unwrap();
+                });
+            }
+            for _ in 0..SYNCS_OF.len() + writes.len() {
+                ends.recv_timeout(Duration::from_secs(60)).unwrap().unwrap();
+            }
+        }
     }
 
     /// The kernel tells of a failed `fsync` once. The writer tells of it at

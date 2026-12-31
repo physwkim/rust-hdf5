@@ -11,6 +11,16 @@
   the rewrite without that write. No file damaged by it was seen. A rewrite of
   an older block after such a sync synced the file once more with nothing left
   to sync.
+- With two threads flushing one file at once and the disk failing, one flush
+  could report success though what it was to put on disk was lost: the system
+  tells of the error once, and the other thread had it. Syncs of a file now
+  take turns, those that wait share the next one, and once one has failed
+  every later one fails too. On Linux a write waits for a running sync only
+  with `sync_ordered`, as before. One that makes a `crash_safe` or reopened
+  file longer also waits while the file cannot be opened a second time (no
+  `/proc`, no descriptor free, no right to write it any more), after the file
+  refused a synced byte at its end (a full disk, an old kernel), and on other
+  systems.
 
 ## 0.8.9
 

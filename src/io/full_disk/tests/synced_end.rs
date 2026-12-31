@@ -141,6 +141,42 @@ fn refused_it_is_not_missed() {
     }
 }
 
+/// While the file cannot be opened once more it is synced as a whole. The
+/// next byte tries again, unless there is no `/proc`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_opening_refused_is_tried_again() {
+    for (errno, passes) in [
+        (libc::EMFILE, true),
+        (libc::EACCES, true),
+        (libc::ENOENT, false),
+    ] {
+        for ordered in [false, true] {
+            let dir = TmpDir::new("synced-end");
+            let mut h = FileHandle::create(&dir.file()).unwrap();
+            h.write_at(0, &[7; 100]).unwrap();
+            if ordered {
+                h.order_writes().unwrap();
+            }
+            let step = |len| {
+                let before = OPENINGS.get();
+                remember();
+                h.sync_len(len).unwrap();
+                let did = DID.take().unwrap();
+                (kept(&did), synced(&did), OPENINGS.get() - before)
+            };
+            let when = format!("errno {errno}, ordered {ordered}");
+            NO_OPENING.set(Some(errno));
+            assert_eq!(step(1000), (0, 1, 1), "{when}");
+            assert_eq!(step(2000), (0, 1, usize::from(passes)), "{when}");
+            unlimited();
+            let (byte, whole) = if passes { (1, 0) } else { (0, 1) };
+            assert_eq!(step(3000), (byte, whole, byte), "{when}");
+            assert_eq!(step(4000), (byte, whole, 0), "{when}");
+        }
+    }
+}
+
 #[test]
 fn a_session_syncs_once_a_step_and_only_for_what_it_rewrites() {
     let count = |of: &dyn Fn(&Hdf5Writer)| {
