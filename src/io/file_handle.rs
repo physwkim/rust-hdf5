@@ -2912,6 +2912,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// Once a sync of any kind has put a block on disk, the writes since then
+    /// go down before a rewrite of it, though no barrier has covered it.
+    #[test]
+    fn a_block_any_sync_put_on_disk_is_rewritten_after_the_writes_before() {
+        let path = tmp("synced_append");
+        let mut handle = FileHandle::create(&path).unwrap();
+        handle.write_at(0, &[1; 16384]).unwrap();
+        handle.order_writes().unwrap();
+        let mut end = 16384;
+        for sync in [FileHandle::sync_data, FileHandle::sync_all] {
+            handle.barrier().unwrap();
+            handle.write_at(end, &[2; 64]).unwrap();
+            sync(&handle).unwrap();
+            journal::start();
+            handle.write_at(end + 64, &[3; 64]).unwrap();
+            handle.write_at(end, &[4; 64]).unwrap();
+            let ops = journal::take();
+            use journal::Op::{Sync, Write};
+            assert!(
+                matches!(&ops[..], [Write(a, _), Sync, Write(b, _)] if (*a, *b) == (end + 64, end)),
+                "rewritten at {end} with the write after it unsynced"
+            );
+            end += 128;
+        }
+        drop(handle);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     /// The sync may not have it: one over it has to sync first.
     #[test]
     fn a_write_made_during_a_sync_does_not_count_as_synced() {
